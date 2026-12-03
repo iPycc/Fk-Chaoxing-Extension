@@ -57,7 +57,6 @@
         "modules/ai/answer/cache.js",
         "modules/ai/net/client.js",
         "modules/ai/answer/validate.js",
-        "modules/ai/chat/session.js",
         "modules/ai/chat/prompt.js",
         "modules/ai/chat/view.js",
         "modules/ai/chat/frame.js",
