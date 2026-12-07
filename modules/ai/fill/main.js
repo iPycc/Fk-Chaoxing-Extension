@@ -5,14 +5,24 @@ const AIAnswerCore = {
   nextQuestionId: 1,
   examSaveQueue: Promise.resolve(),
 
+  // Reading sub-questions share the outer exam container for identification,
+  // temp-save queuing and the native bridge, while keeping their own controls.
+  examRoot(question) {
+    const container = question?.examContainer || question?.container;
+    if (!container) return null;
+    if (/^sigleQuestionDiv_\d+$/.test(container.id || '')) return container;
+    return container.closest?.('.singleQuesId[id^="sigleQuestionDiv_"]') || null;
+  },
+
   isExamQuestion(question) {
-    return /^sigleQuestionDiv_\d+$/.test(question?.container?.id || '') &&
-      question.container.ownerDocument.getElementById('answerMode')?.value === '1';
+    const container = this.examRoot(question);
+    return Boolean(container) && container.ownerDocument.getElementById('answerMode')?.value === '1';
   },
 
   async saveExamAnswer(question, { signal, timeoutSeconds } = {}) {
     signal?.throwIfAborted();
-    const container = question.container;
+    const container = this.examRoot(question) || question?.container;
+    if (!container?.isConnected) throw new Error('题目已变化，请刷新题目列表');
     const id = `${Date.now()}-${Math.random()}`;
     const fields = Array.from(container.querySelectorAll('input, textarea')).filter(field =>
       /^answers?\d+$/.test(field.name) || /^answerEditor\d+$/.test(field.name)
@@ -603,8 +613,14 @@ const AIAnswerCore = {
       (owner?.classList.contains('singleQuesId') ? owner.getAttribute('data') : null) ||
       container?.getAttribute('qid');
     if (!container?.isConnected || !qid) throw new Error('题目控件已失效，请重新提取题目');
+    // Nested reading sub-questions own their answer field even when the outer
+    // exam container's numeric id has no matching input.
     const hidden = Array.from(owner.querySelectorAll('input[type="hidden"]'))
-      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`);
+      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`)
+      || (question.subquestionId
+        ? Array.from(container.querySelectorAll('input[type="hidden"]'))
+          .find(input => input.id === `answer${question.subquestionId}` || input.name === `answer${question.subquestionId}`)
+        : null);
     if (!hidden) throw new Error('未找到题目的隐藏答案字段');
 
     const targets = DropdownQuestions.getTargets(container, question.type);
@@ -923,12 +939,13 @@ const AIAnswerCore = {
   },
 
   writeEditorContent(target, value) {
-    // Writing questions use a plain textarea named answer<id>, not answerEditor<id>.
-    // Some pages inject an empty ueditor iframe into it, so iframe presence is not
-    // a reliable signal for rich text.
-    const editorTextarea = /^answerEditor/i.test(target.textarea?.id || '')
-      || /ueditor|edui/i.test(target.textarea?.id || '');
-    const plainTextarea = !!target.textarea && !editorTextarea;
+    // Homework short answers also use an answer<id> textarea but are backed by
+    // a real UEditor (.edui-editor in the root). Exam essay fields have no such
+    // editor. Detect by DOM, not by id or iframe presence.
+    const hasRichEditor = /^answerEditor/i.test(target.textarea?.id || '')
+      || !!target.root?.querySelector?.('.edui-editor')
+      || !!(target.textarea?.closest?.('.edui-editor'));
+    const plainTextarea = !!target.textarea && !hasRichEditor;
     const html = plainTextarea ? String(value ?? '') : this.buildEditorHtml(value);
     let updated = false;
 

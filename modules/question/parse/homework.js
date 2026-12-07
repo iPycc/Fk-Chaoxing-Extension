@@ -53,7 +53,8 @@ const HomeworkExtractor = {
     // .reader_answer_tit / .clearfix.
     const titleEl = container.querySelector('h3.mark_name, h3, .reader_answer_tit, .clearfix');
     const typeLabel = this.getTypeLabel(container) || QuestionContainers.typeLabel(container);
-    const stem = this.normalizeText(titleEl?.textContent || '')
+    const stem = this.normalizeText(titleEl?.textContent
+      || QuestionContainers.text(QuestionContainers.stemRoot(container)))
       .replace(/^\d+\.\s*/, '')
       .replace(/^\(\d+\)\s*/, '')
       .replace(/^\((?:单选题|多选题|判断题|填空题|简答题|排序题|连线题)\)\s*/, '')

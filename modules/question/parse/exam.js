@@ -48,7 +48,7 @@ const ExamExtractor = {
       if (subItems.length) {
         subItems.forEach(sub => {
           const question = this.parseExamQuestion(sub, container);
-          if (question) questions.push(withContainers ? { ...question, container: sub, docRef: doc } : question);
+          if (question) questions.push(withContainers ? { ...question, container: sub, examContainer: container, docRef: doc } : question);
         });
         return;
       }
