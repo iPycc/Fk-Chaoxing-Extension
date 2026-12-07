@@ -6,3 +6,5 @@ cx-dom/
 .DS_Store
 test/
 AGENTS.md
+
+tests/node_modules/

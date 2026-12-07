@@ -319,6 +319,7 @@ const AIChat = {
     return { id: q.id, questionKey: q.questionKey || QuestionKey.from(q), index: q.index, type: q.type, title: q.title, options: q.options, blankCount: q.blankCount,
       exam: q.exam,
       parentTitle: q.parentTitle, parentId: q.parentId, subquestionId: q.subquestionId, images: q.images, parentImages: q.parentImages,
+      examContainerId: q.examContainerId,
       subquestionNumber: q.subquestionNumber,
       existingAnswer: q.existingAnswer,
       answerDraft: q.type === 'programming' ? q.answerDraft : undefined,

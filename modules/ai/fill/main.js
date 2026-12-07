@@ -5,14 +5,24 @@ const AIAnswerCore = {
   nextQuestionId: 1,
   examSaveQueue: Promise.resolve(),
 
+  // Reading sub-questions share the outer exam container for identification,
+  // temp-save queuing and the native bridge, while keeping their own controls.
+  examRoot(question) {
+    const container = question?.examContainer || question?.container;
+    if (!container) return null;
+    if (/^sigleQuestionDiv_\d+$/.test(container.id || '')) return container;
+    return container.closest?.('.singleQuesId[id^="sigleQuestionDiv_"]') || null;
+  },
+
   isExamQuestion(question) {
-    return /^sigleQuestionDiv_\d+$/.test(question?.container?.id || '') &&
-      question.container.ownerDocument.getElementById('answerMode')?.value === '1';
+    const container = this.examRoot(question);
+    return Boolean(container) && container.ownerDocument.getElementById('answerMode')?.value === '1';
   },
 
   async saveExamAnswer(question, { signal, timeoutSeconds } = {}) {
     signal?.throwIfAborted();
-    const container = question.container;
+    const container = this.examRoot(question) || question?.container;
+    if (!container?.isConnected) throw new Error('题目已变化，请刷新题目列表');
     const id = `${Date.now()}-${Math.random()}`;
     const fields = Array.from(container.querySelectorAll('input, textarea')).filter(field =>
       /^answers?\d+$/.test(field.name) || /^answerEditor\d+$/.test(field.name)
@@ -603,8 +613,14 @@ const AIAnswerCore = {
       (owner?.classList.contains('singleQuesId') ? owner.getAttribute('data') : null) ||
       container?.getAttribute('qid');
     if (!container?.isConnected || !qid) throw new Error('题目控件已失效，请重新提取题目');
+    // Nested reading sub-questions own their answer field even when the outer
+    // exam container's numeric id has no matching input.
     const hidden = Array.from(owner.querySelectorAll('input[type="hidden"]'))
-      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`);
+      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`)
+      || (question.subquestionId
+        ? Array.from(container.querySelectorAll('input[type="hidden"]'))
+          .find(input => input.id === `answer${question.subquestionId}` || input.name === `answer${question.subquestionId}`)
+        : null);
     if (!hidden) throw new Error('未找到题目的隐藏答案字段');
 
     const targets = DropdownQuestions.getTargets(container, question.type);
@@ -714,14 +730,19 @@ const AIAnswerCore = {
   },
 
   async applyFillBlankAnswer(question, answer) {
-    if (!question.fillTargets.length || !Array.isArray(answer.answers) ||
-        answer.answers.length !== question.fillTargets.length || answer.answers.some(value => !String(value || '').trim())) {
-      return false;
-    }
+    const values = Array.isArray(answer.answers)
+      ? answer.answers.slice(0, question.fillTargets.length).map(value => String(value ?? '').trim()) : [];
+    if (!question.fillTargets.length || !values.some(Boolean)) return false;
 
-    const written = question.fillTargets.map((target, index) => this.writeEditorContent(target, answer.answers[index]));
+    // Write whatever the model answered; leave the remaining blanks untouched.
+    const written = question.fillTargets.map((target, index) => {
+      const value = values[index];
+      if (!value) return true;
+      return this.writeEditorContent(target, value);
+    });
     if (written.some(result => !result)) throw new Error('部分填空未能写入，已拒绝标记整题成功');
-    if (question.fillTargets.some((target, index) => !AIFillEditor.matches(target, answer.answers[index]))) {
+    if (question.fillTargets.some((target, index) =>
+      values[index] && !AIFillEditor.matches(target, values[index]))) {
       throw new Error('部分填空写入内容校验失败');
     }
     return true;
@@ -736,6 +757,22 @@ const AIAnswerCore = {
     const written = this.writeEditorContent(target, answer.answer);
     if (written && !AIFillEditor.matches(target, answer.answer)) throw new Error('简答题写入内容校验失败');
     return written;
+  },
+
+  // Chaoxing's submitForm drops temp saves while window.submitOnce is set.
+  // Clicking several sub-questions back-to-back loses all but the first save,
+  // which leaves reading questions marked unanswered on the answer sheet.
+  async waitSubmitIdle(question, attempts = 120) {
+    const doc = question?.container?.ownerDocument;
+    const body = doc?.body;
+    if (!body) return true;
+    // The content script lives in an isolated world, so window.submitOnce is
+    // not shared with the page. lockSubmit() also sets body pointer-events to
+    // none while saving, which is visible through the shared DOM.
+    for (let i = 0; i < attempts && body.style.pointerEvents === 'none'; i++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    return body.style.pointerEvents !== 'none';
   },
 
   async applyChoiceAnswer(question, answer) {
@@ -766,8 +803,10 @@ const AIAnswerCore = {
       const selectedSet = new Set(selectedLetters);
       for (const target of question.choiceTargets) {
         if (this.isChoiceSelected(target) === selectedSet.has(target.letter)) continue;
+        await this.waitSubmitIdle(question);
         const clickTarget = target.clickable || target.item;
         if (clickTarget && typeof clickTarget.click === 'function') clickTarget.click();
+        await this.waitSubmitIdle(question);
       }
       if (await this.waitForChoiceState(question, selectedLetters, 2)) return true;
     }
@@ -900,7 +939,14 @@ const AIAnswerCore = {
   },
 
   writeEditorContent(target, value) {
-    const html = this.buildEditorHtml(value);
+    // Homework short answers also use an answer<id> textarea but are backed by
+    // a real UEditor (.edui-editor in the root). Exam essay fields have no such
+    // editor. Detect by DOM, not by id or iframe presence.
+    const hasRichEditor = /^answerEditor/i.test(target.textarea?.id || '')
+      || !!target.root?.querySelector?.('.edui-editor')
+      || !!(target.textarea?.closest?.('.edui-editor'));
+    const plainTextarea = !!target.textarea && !hasRichEditor;
+    const html = plainTextarea ? String(value ?? '') : this.buildEditorHtml(value);
     let updated = false;
 
     const ue = this.getUeEditorInstance(target.textarea?.id);

@@ -1,6 +1,6 @@
 const QuestionSnapshot = {
   version: 1,
-  transient: new Set(['container', 'docRef', 'fillTargets', 'shortAnswerTargets', 'programTarget', 'choiceTargets']),
+  transient: new Set(['container', 'docRef', 'examContainer', 'fillTargets', 'shortAnswerTargets', 'programTarget', 'choiceTargets']),
   question(question, context = {}) {
     const plain = {};
     for (const [key, value] of Object.entries(question || {})) {
