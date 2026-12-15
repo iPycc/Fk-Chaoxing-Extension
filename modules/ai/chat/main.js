@@ -2,11 +2,10 @@
 const AIChat = {
   root: null, questions: [], history: [], contextQuestions: [], lastReferenceKeys: [], discussionMode: false, pending: null, selected: new Set(),
   lastUsage: null, contextError: null, currentConfig: null, contextInfo: null, infoPort: null, infoRevision: 0,
-  quickEffort: null, historyKey: '', opening: null, launcher: null,
+  quickEffort: null, opening: null, launcher: null,
   snapshotId: '',
   autoApply: true,
   preparingRequest: false,
-  pageKey() { return `aiChat:${location.origin}${location.pathname}${location.search}`; },
   el(id) { return this.root?.getElementById(id); },
   clampPosition() {
     const host = this.root?.host;
@@ -80,13 +79,6 @@ const AIChat = {
     if (this.launcher) this.launcher.hidden = true;
     if (!automatic && this.root.host.classList.contains('minimized')) this.el('minimize').click();
     if (this.pending) { if (!automatic) this.el('input').focus(); return; }
-    const key = this.pageKey();
-    const data = await chrome.storage.local.get(key);
-    if (this.historyKey !== key) {
-      this.historyKey = key;
-      this.restoreSession(data[key]);
-      if (this.isDiscussion()) { this.el('all').checked = false; this.selected.clear(); }
-    }
     this.renderHistory();
     await this.refresh();
     if (!automatic) this.el('input').focus();
@@ -208,7 +200,7 @@ const AIChat = {
         this.updateActions();
       }
       if (changes.activeAiProfileId || changes.aiProfiles) {
-        if (changes.aiProfiles) { this.lastUsage = null; this.contextError = null; await this.persist(); }
+        if (changes.aiProfiles) { this.lastUsage = null; this.contextError = null; }
         await this.loadModels();
       }
     });
@@ -410,40 +402,8 @@ const AIChat = {
       (item.request?.mode === 'chat' || Boolean(item.request?.input?.trim())));
   },
   currentMode(input = this.el('input').value.trim()) { return this.isDiscussion() || input ? 'chat' : 'answer'; },
-  restoreSession(saved) {
-    saved = AIChatSession.migrate(saved);
-    const history = Array.isArray(saved) ? saved : saved?.history;
-    this.history = Array.isArray(history) ? history : [];
-    const known = new Map((saved?.contextQuestions || []).map(q => [this.questionKey(q), q]));
-    this.lastReferenceKeys = saved?.lastReferenceKeys || [];
-    for (const item of this.history) {
-      const request = item.request;
-      if (!request?.context) continue;
-      if (!saved?.contextQuestions) {
-        for (const q of request.context) known.set(this.questionKey(q), q);
-        if (request.context.length) this.lastReferenceKeys = request.context.map(q => this.questionKey(q));
-      }
-      if (request.mode === 'chat') {
-        request.contextKeys = request.context.map(q => this.questionKey(q));
-        request.referenceKeys = request.contextKeys;
-        delete request.context;
-        delete request.target;
-      }
-    }
-    this.contextQuestions = [...known.values()];
-    this.lastUsage = saved?.lastUsage || null;
-    this.contextError = saved?.contextError || null;
-    this.discussionMode = !Array.isArray(saved) && saved?.discussionMode === true;
-    this.discussionMode = this.isDiscussion();
-    this.history = this.history.slice(-60);
-  },
-  async persist() {
-    await chrome.storage.local.set({ [this.pageKey()]: { version: 2, history: this.history.slice(-60), discussionMode: this.isDiscussion(),
-      contextQuestions: this.contextQuestions, lastReferenceKeys: this.lastReferenceKeys,
-      lastUsage: this.lastUsage, contextError: this.contextError } });
-  },
-  async clearContext() {
-    if (this.pending) return;
+  clearContext() {
+    if (this.pending || this.preparingRequest) return;
     this.history = [];
     this.discussionMode = false;
     this.contextQuestions = []; this.lastReferenceKeys = []; this.lastUsage = null; this.contextError = null;
@@ -452,14 +412,11 @@ const AIChat = {
     this.renderHistory();
     this.renderQuestions();
     this.task('上下文已清空，已保留题目引用。', 'success');
-    try { await this.persist(); }
-    catch (error) { this.task(`清空记录保存失败：${error.message}`, 'error'); }
   },
   renderHistory() {
     const feed = this.el('feed'); feed.replaceChildren();
     this.history.forEach(item => {
-      const bubble = this.addBubble(item.role, item.text, item.modelLabel ||
-        (item.role === 'assistant' ? 'AI · 旧记录未保存模型' : ''), item.request);
+      const bubble = this.addBubble(item.role, item.text, item.modelLabel, item.request);
       if (item.role === 'assistant' && (item.thought || item.thoughtStatus)) this.addThought(bubble,
         item.thought || this.thoughtNote(item.thoughtStatus), item);
     });
@@ -595,7 +552,6 @@ const AIChat = {
     if (mode !== 'chat' && !request.target.length) return this.task('请先选择作答目标', 'error');
     if (mode === 'chat' && !input) {
       this.acceptRequest(request);
-      await this.persist();
       return this.task('题目资料已加入对话，可直接输入内容继续讨论。未调用模型。', 'success');
     }
     const config = await AIApi.loadConfig();
@@ -619,7 +575,6 @@ const AIChat = {
       if (!prior) {
         this.acceptRequest(request);
       }
-      await this.persist();
       this.task(`共 ${batches.length} 批，每批最多引用 ${settings.batchSize} 题，同时处理 ${Math.min(settings.concurrency, batches.length)} 批；首次响应 ${settings.firstByteTimeoutSeconds} 秒，流空闲 ${settings.idleTimeoutSeconds} 秒。`);
       let nextBatch = 0;
       const worker = async () => {
@@ -697,7 +652,6 @@ const AIChat = {
     finally {
       this.pending = null;
       this.setBusy(false);
-      await this.persist();
     }
   },
   streamReply(config, request, history, job, assistant, thoughtView) {

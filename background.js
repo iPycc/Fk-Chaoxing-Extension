@@ -17,8 +17,16 @@ const log = {
   error: (msg) => console.error(`${BACKGROUND_PREFIX} ${msg}`)
 };
 
-chrome.runtime.onInstalled.addListener(() => {
-  log.info('Extension installed/updated');
+chrome.runtime.onInstalled.addListener(async ({ reason }) => {
+  if (reason !== 'update') return;
+  try {
+    const storage = chrome.storage.local;
+    const keys = storage.getKeys ? await storage.getKeys() : Object.keys(await storage.get(null));
+    const sessions = keys.filter(key => /^aiChat:https?:\/\//.test(key));
+    if (sessions.length) await storage.remove(sessions);
+  } catch (error) {
+    log.error('清理旧版 AI 对话记录失败', error);
+  }
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
