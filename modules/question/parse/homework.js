@@ -80,9 +80,32 @@ const HomeworkExtractor = {
     };
   },
 
+  parseQuizQuestion(container) {
+    // Rich text can sit beside the question-name paragraph after HTML parsing.
+    const stem = container.cloneNode(true);
+    stem.querySelectorAll('.option-list, script, style').forEach(node => node.remove());
+    const title = QuestionContainers.withImageLinks(
+      this.normalizeText(stem.textContent || '').replace(/^\d+[.、．]\s*/, ''), stem);
+    if (!title) return null;
+
+    const options = Array.from(container.querySelectorAll('.option-list > li')).map((row, index) => {
+      const letter = row.querySelector('.option-letter')?.textContent?.match(/[A-Z]/i)?.[0]?.toUpperCase()
+        || this.getOptionLetter(index);
+      const content = row.cloneNode(true);
+      content.querySelectorAll('.option-letter, script, style').forEach(node => node.remove());
+      const text = QuestionContainers.withImageLinks(this.normalizeText(content.textContent || ''), content);
+      return text ? `${letter}. ${text}` : '';
+    }).filter(Boolean);
+    const label = container.querySelector('.question-name .grey-text')?.textContent || '';
+    const type = label.includes('多选') || container.classList.contains('multiple-choice') ? 'multi' :
+      /单选|判断/.test(label) || container.classList.contains('single-choice') ? 'single' : 'other';
+    return { title, options, type };
+  },
+
   // Main extraction method
   extract(doc = document, withContainers = false) {
-    const questions = [];
+    const questions = Array.from(doc.querySelectorAll('.left-question-list .question-item'))
+      .map(container => this.parseQuizQuestion(container)).filter(Boolean);
     const modernQuestionSelector = '.questionLi.singleQuesId, .singleQuesId[id^="question"], .singleQuesId[typename]';
 
     // Expand reading/listening sub-questions; otherwise one big question with
