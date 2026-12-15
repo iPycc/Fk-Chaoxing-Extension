@@ -237,7 +237,10 @@ const AIApi = {
       return answer.answers.every(value => labels.includes(value)) ? '' : '多选答案包含题目中不存在的选项';
     }
     if (question.type === 'fill_blank') {
-      return Array.isArray(answer.answers) && answer.answers.length === question.blankCount && answer.answers.every(Boolean)
+      const values = Array.isArray(answer.answers)
+        ? answer.answers.map(value => String(value ?? '').trim()) : [];
+      // Allow partial answers: unfilled blanks stay empty for manual work.
+      return values.length > 0 && values.length <= question.blankCount && values.some(Boolean)
         ? '' : '填空答案数量不完整';
     }
     if (question.type === 'sorting' || question.type === 'matching') {

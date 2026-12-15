@@ -1,21 +1,67 @@
 // Locate actual questions before parsing titles or answer controls.
 const QuestionContainers = {
   find(doc = document) {
-    const candidates = Array.from(doc.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer'));
+    const candidates = Array.from(doc.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer, .readCompreHensionItem'));
     return candidates.filter(container => {
       if (!container.isConnected) return false;
       // A combined question contributes context; only its leaf questions own answers.
-      if (Array.from(container.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer'))
+      if (Array.from(container.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer, .readCompreHensionItem'))
         .some(child => this.hasTitle(child))) return false;
       return this.hasTitle(container);
     });
   },
 
+  isSubquestion(container) {
+    return Boolean(container?.classList?.contains('reading_answer') || container?.classList?.contains('readCompreHensionItem'));
+  },
+
+  subquestionParent(container) {
+    if (!this.isSubquestion(container)) return null;
+    // Prefer the passage wrapper so its shared text survives; fall back to the
+    // owning question when the page nests sub-questions directly.
+    return container.parentElement?.closest('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu') || null;
+  },
+
+  // Identity of the owning big question, independent of transient answer state.
+  stableId(node) {
+    let current = node;
+    while (current) {
+      const direct = current.id || current.getAttribute?.('itemid') || current.getAttribute?.('qid');
+      if (direct) return direct;
+      // TiMu[data] is a type on .TiMu but an ID on .singleQuesId.
+      if (current.classList?.contains('singleQuesId') && current.getAttribute('data')) return current.getAttribute('data');
+      current = current.parentElement?.closest('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
+    }
+    if (!node) return '';
+    const passages = node.ownerDocument.querySelectorAll('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
+    return 'passage:' + (Array.from(passages).indexOf(node) + 1);
+  },
+
+  subquestionId(container, parent, parentId, number) {
+    const itemId = container.getAttribute('itemid');
+    if (itemId || !this.isSubquestion(container)) return itemId || '';
+    const direct = container.getAttribute('qid') || container.querySelector('[itemid]')?.getAttribute('itemid');
+    if (direct) return direct;
+    for (const field of container.querySelectorAll('input[type="hidden"]')) {
+      const id = /^answer(\d+)$/.exec(field.name) || /^answer(\d+)$/.exec(field.id);
+      if (id) return id[1];
+    }
+    const siblings = (parent || container.ownerDocument).querySelectorAll('.reading_answer, .readCompreHensionItem');
+    const ordinal = Array.from(siblings).indexOf(container) + 1;
+    return (parentId || 'document') + '#' + ((parent && number) || ordinal);
+  },
+
+  subquestionNumber(container) {
+    if (!this.isSubquestion(container)) return '';
+    return (container.querySelector('.index, .reader_answer_tit')?.textContent || '').trim().match(/^[（(]?(\d+)/)?.[1] || '';
+  },
+
   titleRoot(container) {
-    const selectors = '.reader_answer_tit, .Zy_TItle, .Zy_Title, .newZy_TItle, .newZy_Title, h3.mark_name, h3';
-    const roots = Array.from(container.querySelectorAll(selectors));
-    return roots.find(node => node.closest('.reading_answer, .singleQuesId, .questionLi, .TiMu') === container)
-      || roots.find(node => !node.closest('.reading_answer') || node.closest('.reading_answer') === container) || null;
+    const selectors = '.reader_answer_tit, .Zy_TItle, .Zy_Title, .newZy_TItle, .newZy_Title, h3.mark_name, h3, .clearfix';
+    // A title belongs to this container only; a parent passage title must not
+    // leak into a sub-question.
+    return Array.from(container.querySelectorAll(selectors))
+      .find(node => node.closest('.reading_answer, .readCompreHensionItem, .singleQuesId, .questionLi, .TiMu') === container) || null;
   },
 
   typeLabel(container) {
@@ -26,7 +72,7 @@ const QuestionContainers = {
     // Saved and live homework pages place rich question content beside the h3.
     // Keep the entire question region, excluding child questions and answer UI.
     const clone = container.cloneNode(true);
-    clone.querySelectorAll('.readComprehensionQues, .reading_answer, .stem_answer, .stem_answer2, .Answer, .Zy_ulTop, .Zy_ulTk, .blankItemDiv, .matching, .selectBox, .edui-editor, .InpDIV, input, textarea, iframe, button, script, style')
+    clone.querySelectorAll('.readComprehensionQues, .reading_answer, .readCompreHensionItem, .stem_answer, .stem_answer2, .Answer, .Zy_ulTop, .Zy_ulTk, .blankItemDiv, .matching, .selectBox, .edui-editor, .InpDIV, input, textarea, iframe, button, script, style')
       .forEach(node => node.remove());
     this.optionNodes(clone).forEach(node => node.remove());
     return clone;
@@ -40,7 +86,7 @@ const QuestionContainers = {
       // The marker itself can carry qid; start from its parent to keep the answer text.
       const row = marker.parentElement?.closest('.answerBg, .hoverDiv, [qid], li, .clearfix') || marker.parentElement;
       return row !== container && container.contains(row) &&
-        row.closest('.reading_answer, .singleQuesId, .questionLi, .TiMu') === container ? row : null;
+        row.closest('.reading_answer, .readCompreHensionItem, .singleQuesId, .questionLi, .TiMu') === container ? row : null;
     }).filter(Boolean);
     if (rows.length) return [...new Set(rows)];
     return Array.from(container.querySelectorAll('.stem_answer .answerBg, .stem_answer2 .answerBg, .stem_answer .hoverDiv, .stem_answer2 .hoverDiv, ul.Zy_ulTop li, .stem_answer li'))
@@ -93,23 +139,27 @@ const QuestionContainers = {
 
   describe(container) {
     const root = this.stemRoot(container);
-    const parent = container.classList.contains('reading_answer')
-      ? container.parentElement?.closest('.singleQuesId, .questionLi, .TiMu') : null;
+    const parent = this.subquestionParent(container);
+    const parentId = this.stableId(parent);
     const parentRoot = parent ? this.stemRoot(parent) : null;
+    const number = this.subquestionNumber(container);
     const optionRoots = [...this.optionNodes(container), ...container.querySelectorAll('.lineCt, .firstUlList > li:not(.groupTitile), .secondUlList > li:not(.groupTitile), .stem_answer > .clearfix')];
+    const examContainer = container.closest('.singleQuesId[id^="sigleQuestionDiv_"]');
     return {
       title: this.text(root),
       parentTitle: parentRoot ? this.text(parentRoot) : '',
-      parentId: parent?.getAttribute('data') || parent?.id || '',
-      subquestionId: container.getAttribute('itemid') || '',
-      subquestionNumber: container.classList.contains('reading_answer') ? this.titleRoot(container)?.textContent?.trim().match(/^[（(](\d+)[）)]/)?.[1] || '' : '',
+      parentId,
+      subquestionId: this.subquestionId(container, parent, parentId, number),
+      subquestionNumber: number,
       images: [...this.images(root), ...optionRoots.flatMap(node => this.images(node))],
-      parentImages: this.images(parentRoot)
+      parentImages: this.images(parentRoot),
+      examContainer,
+      examContainerId: examContainer?.id || ''
     };
   },
 
   sameContext(left, right) {
-    return ['parentTitle', 'parentId', 'subquestionId', 'images', 'parentImages']
+    return ['parentTitle', 'parentId', 'subquestionId', 'images', 'parentImages', 'examContainerId']
       .every(key => JSON.stringify(left[key]) === JSON.stringify(right[key]));
   },
 

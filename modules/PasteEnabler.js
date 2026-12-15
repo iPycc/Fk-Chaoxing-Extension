@@ -59,6 +59,15 @@ const PasteEnabler = {
     } catch (err) {}
   },
 
+  allowNativePaste() {
+    document.addEventListener('paste', event => {
+      const field = event.target;
+      if (field?.tagName !== 'TEXTAREA' || !/^answer\d+$/.test(field.id)) return;
+      if (!field.closest('.singleQuesId[id^="sigleQuestionDiv_"]') || field.closest('.edui-editor')) return;
+      event.stopPropagation();
+    }, true);
+  },
+
   enableSituationalDialogueClipboard() {
     ['paste', 'copy'].forEach(type => {
       document.addEventListener(type, event => {
@@ -129,6 +138,7 @@ const PasteEnabler = {
     this.injectGlobalStyles();
     this.removeGlobalRestrictions();
     this.enableExistingElements();
+    this.allowNativePaste();
     this.enableSituationalDialogueClipboard();
     this.startMutationObserver();
     
