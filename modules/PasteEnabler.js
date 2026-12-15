@@ -59,17 +59,12 @@ const PasteEnabler = {
     } catch (err) {}
   },
 
-  // Some exam pages register a bubble-phase paste listener directly on the
-  // textarea that calls preventDefault(), so Ctrl+V is silently rejected.
-  // Stop the event in the capture phase before it reaches that listener while
-  // leaving the browser's native paste action intact.
   allowNativePaste() {
     document.addEventListener('paste', event => {
-      const el = event.target;
-      if (!el) return;
-      const editable = el.tagName === 'TEXTAREA' || el.tagName === 'INPUT' || el.isContentEditable;
-      if (!editable) return;
-      event.stopImmediatePropagation();
+      const field = event.target;
+      if (field?.tagName !== 'TEXTAREA' || !/^answer\d+$/.test(field.id)) return;
+      if (!field.closest('.singleQuesId[id^="sigleQuestionDiv_"]') || field.closest('.edui-editor')) return;
+      event.stopPropagation();
     }, true);
   },
 

@@ -893,6 +893,11 @@ const AIChat = {
           const remoteResult = q.remote ? await this.applyRemote(q, snap, answer, options) : null;
           const applied = q.remote ? remoteResult : await AIAnswerCore.applyAnswerToQuestion(q, answer, options);
           job.controller.signal.throwIfAborted();
+          if (applied?.status === 'partial' || applied?.status === 'incomplete') {
+            apply.textContent = applied.message;
+            this.task('题目 ' + q.index + '：' + applied.message, 'info');
+            return;
+          }
           if (!applied?.ok) throw new Error(applied?.message || applied?.status || '未找到可写入的编辑器或答案控件');
           if (q.remote) {
             if (remoteResult.question) Object.assign(q, remoteResult.question);

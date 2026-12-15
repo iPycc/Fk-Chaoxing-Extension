@@ -507,7 +507,7 @@ const AIAnswerCore = {
           if (question.exam) savedCount += 1;
         } else {
           skippedCount += 1;
-          AINotify.warning(`题目${question.index || index + 1}未写入：${this.escapeHtml(applied.message || applied.status || '缺少可用控件')}`);
+          AINotify.warning(`题目${question.index || index + 1}未完成填写：${this.escapeHtml(applied.message || applied.status || '缺少可用控件')}`);
         }
       } catch (err) {
         if (err.examSaveError) throw Object.assign(err, { appliedCount, skippedCount: skippedCount + 1, savedCount });
@@ -524,11 +524,23 @@ const AIAnswerCore = {
       ? AIFillChoice.expected(question, answer)
       : question.type === 'fill_blank' || question.type === 'short_answer' || question.type === 'programming'
         ? AIFillEditor.expected(question, answer) : answer.answers || answer.pairs;
-    if (!this.isExamQuestion(question)) {
+    const exam = this.isExamQuestion(question);
+    const missing = question.type === 'fill_blank'
+      ? question.fillTargets.flatMap((_, i) => String(answer.answers?.[i] ?? '').trim() ? [] : [i + 1])
+      : [];
+    const reminder = missing.length ? '请手动填写第 ' + missing.join('、') + ' 空' : '';
+    if (exam && reminder) {
+      return { ...AIFillVerify.result(false, 'incomplete', expected, question.existingAnswer),
+        message: '第 ' + missing.join('、') + ' 空缺少答案，已跳过整题，请手动填写本题。' };
+    }
+    if (!exam) {
       const previous = AIFillVerify.current(question);
       try {
         const written = await this.writeAnswerToQuestion(question, answer);
         const actual = written ? AIFillVerify.current(question) : null;
+        if (written && reminder) {
+          return { ...AIFillVerify.result(false, 'partial', expected, actual), message: '已部分填写。' + reminder };
+        }
         if (written) return AIFillVerify.result(true, 'written', expected, actual);
         return AIFillVerify.result(false, 'unsupported', expected, actual,
           await AIFillVerify.restore(question, previous));
@@ -759,22 +771,6 @@ const AIAnswerCore = {
     return written;
   },
 
-  // Chaoxing's submitForm drops temp saves while window.submitOnce is set.
-  // Clicking several sub-questions back-to-back loses all but the first save,
-  // which leaves reading questions marked unanswered on the answer sheet.
-  async waitSubmitIdle(question, attempts = 120) {
-    const doc = question?.container?.ownerDocument;
-    const body = doc?.body;
-    if (!body) return true;
-    // The content script lives in an isolated world, so window.submitOnce is
-    // not shared with the page. lockSubmit() also sets body pointer-events to
-    // none while saving, which is visible through the shared DOM.
-    for (let i = 0; i < attempts && body.style.pointerEvents === 'none'; i++) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
-    return body.style.pointerEvents !== 'none';
-  },
-
   async applyChoiceAnswer(question, answer) {
     if (!question.choiceTargets.length) {
       return false;
@@ -803,10 +799,8 @@ const AIAnswerCore = {
       const selectedSet = new Set(selectedLetters);
       for (const target of question.choiceTargets) {
         if (this.isChoiceSelected(target) === selectedSet.has(target.letter)) continue;
-        await this.waitSubmitIdle(question);
         const clickTarget = target.clickable || target.item;
         if (clickTarget && typeof clickTarget.click === 'function') clickTarget.click();
-        await this.waitSubmitIdle(question);
       }
       if (await this.waitForChoiceState(question, selectedLetters, 2)) return true;
     }
@@ -945,11 +939,11 @@ const AIAnswerCore = {
     const hasRichEditor = /^answerEditor/i.test(target.textarea?.id || '')
       || !!target.root?.querySelector?.('.edui-editor')
       || !!(target.textarea?.closest?.('.edui-editor'));
-    const plainTextarea = !!target.textarea && !hasRichEditor;
+    const plainTextarea = !!target.textarea && !hasRichEditor && !target.iframe && !target.inputDiv;
     const html = plainTextarea ? String(value ?? '') : this.buildEditorHtml(value);
     let updated = false;
 
-    const ue = this.getUeEditorInstance(target.textarea?.id);
+    const ue = plainTextarea ? null : this.getUeEditorInstance(target.textarea?.id);
     if (ue && typeof ue.setContent === 'function') {
       try {
         ue.setContent(html, false);

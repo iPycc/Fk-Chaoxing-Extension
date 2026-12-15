@@ -30,18 +30,25 @@ const QuestionContainers = {
       if (direct) return direct;
       // TiMu[data] is a type on .TiMu but an ID on .singleQuesId.
       if (current.classList?.contains('singleQuesId') && current.getAttribute('data')) return current.getAttribute('data');
-      const hidden = current.querySelector?.('input[type="hidden"][name^="answer"], input[type="hidden"][id^="answer"]');
-      const platform = (hidden?.name || hidden?.id || '').replace(/^answer/, '');
-      if (platform) return platform;
       current = current.parentElement?.closest('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
     }
-    return '';
+    if (!node) return '';
+    const passages = node.ownerDocument.querySelectorAll('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
+    return 'passage:' + (Array.from(passages).indexOf(node) + 1);
   },
 
-  hash(value = '') {
-    let hash = 2166136261;
-    for (const char of String(value)) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); }
-    return (hash >>> 0).toString(36);
+  subquestionId(container, parent, parentId, number) {
+    const itemId = container.getAttribute('itemid');
+    if (itemId || !this.isSubquestion(container)) return itemId || '';
+    const direct = container.getAttribute('qid') || container.querySelector('[itemid]')?.getAttribute('itemid');
+    if (direct) return direct;
+    for (const field of container.querySelectorAll('input[type="hidden"]')) {
+      const id = /^answer(\d+)$/.exec(field.name) || /^answer(\d+)$/.exec(field.id);
+      if (id) return id[1];
+    }
+    const siblings = (parent || container.ownerDocument).querySelectorAll('.reading_answer, .readCompreHensionItem');
+    const ordinal = Array.from(siblings).indexOf(container) + 1;
+    return (parentId || 'document') + '#' + ((parent && number) || ordinal);
   },
 
   subquestionNumber(container) {
@@ -132,39 +139,17 @@ const QuestionContainers = {
 
   describe(container) {
     const root = this.stemRoot(container);
-    const isSub = this.isSubquestion(container);
     const parent = this.subquestionParent(container);
+    const parentId = this.stableId(parent);
     const parentRoot = parent ? this.stemRoot(parent) : null;
     const number = this.subquestionNumber(container);
-    const parentKey = isSub ? this.stableId(parent) || (function () {
-      const text = QuestionContainers.text(parentRoot);
-      const images = JSON.stringify(QuestionContainers.images(parentRoot));
-      const documentRoot = parent?.ownerDocument;
-      const ordinal = documentRoot
-        ? Array.from(documentRoot.querySelectorAll('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu')).indexOf(parent) + 1
-        : 0;
-      return `p${QuestionContainers.hash(`${text}\n${images}`)}#${ordinal}`;
-    })() : '';
     const optionRoots = [...this.optionNodes(container), ...container.querySelectorAll('.lineCt, .firstUlList > li:not(.groupTitile), .secondUlList > li:not(.groupTitile), .stem_answer > .clearfix')];
     const examContainer = container.closest('.singleQuesId[id^="sigleQuestionDiv_"]');
     return {
       title: this.text(root),
       parentTitle: parentRoot ? this.text(parentRoot) : '',
-      parentId: parent ? this.stableId(parent) : '',
-      // Reading sub-questions have no itemid/qid; judge sub-questions even have
-      // an empty hidden answer name. Fall back through itemid, hidden field and
-      // a parent-scoped number so repeats across passages stay unique.
-      subquestionId: (function () {
-        const direct = container.getAttribute('itemid')
-          || container.querySelector('[itemid]')?.getAttribute('itemid') || '';
-        if (direct) return direct;
-        if (!isSub) return '';
-        const hidden = container.querySelector('input[type="hidden"][name^="answer"], input[type="hidden"][id^="answer"]');
-        const platform = (hidden?.name || hidden?.id || '').replace(/^answer/, '');
-        if (platform) return platform;
-        const ordinal = Array.from(parent.querySelectorAll('.reading_answer, .readCompreHensionItem')).indexOf(container) + 1;
-        return `${parentKey}#${number || ordinal}`;
-      })(),
+      parentId,
+      subquestionId: this.subquestionId(container, parent, parentId, number),
       subquestionNumber: number,
       images: [...this.images(root), ...optionRoots.flatMap(node => this.images(node))],
       parentImages: this.images(parentRoot),
