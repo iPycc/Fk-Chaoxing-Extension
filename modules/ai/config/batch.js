@@ -6,6 +6,7 @@ const AIBatchConfig = {
   labels: { batchSize: '每次请求题目数', concurrency: '同时并发数', maxRetries: '失败重试次数',
     firstByteTimeoutSeconds: '首次响应超时', idleTimeoutSeconds: '流空闲超时', maxRequestSeconds: '请求最长时间' },
   normalize(settings = {}) {
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('答题设置格式不正确');
     const migrated = { ...settings };
     if (migrated.idleTimeoutSeconds === undefined && migrated.timeoutSeconds !== undefined) {
       migrated.idleTimeoutSeconds = migrated.timeoutSeconds;
@@ -13,7 +14,7 @@ const AIBatchConfig = {
     const result = {};
     for (const [key, [min, max]] of Object.entries(this.limits)) {
       const raw = migrated[key] === undefined ? this.defaults[key] : migrated[key];
-      const value = Number(raw);
+      const value = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
       if (!Number.isInteger(value) || value < min || value > max || raw === '') {
         throw new Error(`${this.labels[key]}必须为 ${min} 到 ${max} 之间的整数`);
       }
@@ -38,8 +39,9 @@ AIConfig.batchDefaults = AIBatchConfig.defaults;
 AIConfig.batchLimits = AIBatchConfig.limits;
 AIConfig.normalizeBatchSettings = settings => AIBatchConfig.normalize(settings);
 AIConfig.normalizeTimeoutSeconds = value => {
-  const seconds = Number(value ?? AIBatchConfig.defaults.idleTimeoutSeconds);
-  if (!Number.isInteger(seconds) || seconds <= 0) throw new Error('请求超时必须为正整数秒');
+  const raw = value === undefined ? AIBatchConfig.defaults.idleTimeoutSeconds : value;
+  const seconds = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw) : raw;
+  if (!Number.isInteger(seconds) || seconds <= 0 || seconds > AIBatchConfig.limits.maxRequestSeconds[1]) throw new Error('请求超时必须为正整数秒');
   return seconds;
 };
 AIConfig.loadBatchSettings = () => AIBatchConfig.load();

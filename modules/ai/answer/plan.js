@@ -1,5 +1,6 @@
 const AIAnswerPlan = {
   split(request, batchSize, key = question => question.questionKey || `${question.index}:${question.id}`) {
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) throw new Error('每批题目数必须为正整数');
     const questions = request.mode === 'answer' ? request.target : request.context;
     if (!questions.length) return [{ ...request, context: [], target: [] }];
     const targetKeys = new Set((request.target || []).map(key));

@@ -2,6 +2,42 @@
 const AIConfig = {
   efforts: ['', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
   apiTypes: ['chat_completions', 'responses', 'anthropic_messages', 'gemini_generate_content'],
+  selected(data) {
+    if (data.aiProfiles === undefined && data.activeAiProfileId == null) {
+      return data.aiConfig == null ? null : this.normalize(data.aiConfig);
+    }
+    if (data.activeAiProfileId != null && typeof data.activeAiProfileId !== 'string') {
+      throw new Error('当前模型配置已失效，请重新选择模型');
+    }
+    const profiles = data.aiProfiles;
+    if (Array.isArray(profiles) && !profiles.length && !data.activeAiProfileId) return null;
+    const matches = Array.isArray(profiles) && data.activeAiProfileId
+      ? profiles.filter(item => item?.id === data.activeAiProfileId) : [];
+    if (matches.length !== 1) throw new Error('当前模型配置已失效，请重新选择模型');
+    return this.normalize(matches[0]);
+  },
+  storedProfiles(profiles = []) {
+    const valid = [], invalid = [], ids = new Map();
+    if (!Array.isArray(profiles)) return { valid, invalid: [profiles] };
+    for (const item of profiles) ids.set(item?.id, (ids.get(item?.id) || 0) + 1);
+    for (const item of profiles) {
+      if (!item?.id || ids.get(item.id) !== 1) { invalid.push(item); continue; }
+      try { valid.push(this.normalize(item)); }
+      catch { invalid.push(item); }
+    }
+    return { valid, invalid };
+  },
+  endpoint(address, image = false) {
+    let url;
+    try { url = new URL(address); } catch { throw new Error('网站地址格式不正确'); }
+    if (!url.hostname || /\*|%2a/i.test(url.hostname) || url.username || url.password || url.hash ||
+        (!image && url.search)) throw new Error('请填写不含通配符、凭据或参数的具体网站地址');
+    const loopback = ['localhost', '[::1]'].includes(url.hostname) || /^127\.\d+\.\d+\.\d+$/.test(url.hostname);
+    if (url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) {
+      throw new Error('请使用 HTTPS 地址，仅本机回环地址支持 HTTP');
+    }
+    return url;
+  },
   protocolIdentity(config) {
     return JSON.stringify([config.id || '', config.baseUrl, config.path, config.model, config.apiType]);
   },
@@ -21,14 +57,23 @@ const AIConfig = {
     return { inputTokens: count(inputTokens), outputTokens: count(outputTokens) };
   },
   apiError(error = {}, status) {
-    const message = typeof error === 'string' ? error : error.message || 'AI API 返回错误';
-    const code = typeof error === 'object' ? error.code || error.type : '';
+    const message = typeof error === 'string' ? error : String(error?.message || 'AI API 返回错误');
+    const code = error?.code || error?.type || '';
     const contextLimit = ![401, 402, 403, 429].includes(status) &&
       !['rate_limit_exceeded', 'overloaded_error', 'insufficient_quota', 'billing_error', 8].includes(code) && (
       ['context_length_exceeded', 'prompt_too_long', 'input_too_long', 'context_window_exceeded'].includes(code) ||
       /(?:maximum context length|context (?:window|length).*(?:exceed|too (?:long|large))|prompt is too long|input(?: token count| length| tokens)?.*(?:exceeds? (?:the )?(?:maximum|max|limit)|too (?:long|large))|上下文.{0,15}(?:超出|超过|超限)|输入.{0,15}(?:超过.{0,10}上限|过长))/i.test(message));
-    return Object.assign(new Error(message), { contextLimit,
-      retryable: !contextLimit && (status === 408 || status === 429 || status >= 500 ||
+    const permanent = [401, 402, 403].includes(status) || ['insufficient_quota', 'billing_error', 'billing_hard_limit_reached'].includes(code)
+      || /insufficient[_ ]quota|exceeded your current quota|余额不足|额度不足/i.test(message);
+    // Provider errors can echo credentials or the complete request body.
+    const reason = contextLimit ? '输入超过模型上下文限制'
+      : status === 401 || status === 403 ? '接口拒绝访问，请检查密钥和权限'
+      : permanent ? '模型额度不足或计费异常'
+      : status === 429 ? '请求过于频繁，请稍后重试'
+      : status === 404 ? '未找到接口或模型，请检查地址和模型 ID'
+      : status >= 500 ? '模型服务暂时不可用' : '模型接口返回错误，请检查请求参数';
+    return Object.assign(new Error(reason), { contextLimit,
+      retryable: !permanent && !contextLimit && (status === 408 || status === 429 || status >= 500 ||
         ['server_error', 'rate_limit_exceeded', 'overloaded_error', 'api_error', 8, 13, 14].includes(code)) });
   },
   legacySystemPrompt: '请准确理解题意；程序题优先沿用答题区现有代码和注释中的步骤。',
@@ -98,14 +143,20 @@ const AIConfig = {
   },
 
   normalizeClaudeFallback(value) {
-    if (value === undefined || value === null || String(value).trim() === '') return null;
-    const tokens = Number(value);
+    if (value == null || (typeof value === 'string' && !value.trim())) return null;
+    const tokens = typeof value === 'number' || typeof value === 'string' ? Number(value) : NaN;
     if (!Number.isSafeInteger(tokens) || tokens <= 0) throw new Error('Claude 查询失败时的最大输出 tokens 必须为正整数，或留空');
     return tokens;
   },
 
   normalize(config = {}) {
-    const apiType = config.apiType || 'chat_completions';
+    const textFields = ['id', 'name', 'baseUrl', 'apiKey', 'path', 'model', 'apiType', 'apiVersion', 'workspaceId',
+      'reasoningEffort', 'answerPrompt', 'chatPrompt'];
+    if (!config || typeof config !== 'object' || Array.isArray(config) ||
+        textFields.some(key => config[key] !== undefined && typeof config[key] !== 'string')) {
+      throw new Error('模型配置格式不正确，请重新配置');
+    }
+    const apiType = config.apiType ?? 'chat_completions';
     if (!this.apiTypes.includes(apiType)) {
       throw new Error('不支持的 AI API 类型');
     }
@@ -117,8 +168,8 @@ const AIConfig = {
     if (!path.startsWith('/')) path = `/${path}`;
     const rawTemperature = config.temperature === undefined
       ? this.defaultTemperature(apiType) : config.temperature;
-    const temperature = rawTemperature === null || String(rawTemperature).trim() === ''
-      ? null : Number(rawTemperature);
+    const temperature = typeof rawTemperature === 'string'
+      ? (rawTemperature.trim() ? Number(rawTemperature) : null) : rawTemperature;
     if (temperature !== null && (!Number.isFinite(temperature) || temperature < 0 || temperature > 2)) {
       throw new Error('温度必须为 0 到 2 之间的数字，或留空');
     }
