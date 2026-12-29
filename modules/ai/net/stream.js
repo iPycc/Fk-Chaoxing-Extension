@@ -148,7 +148,10 @@ const AIStream = {
       if (candidate?.finishReason === 'STOP') terminal = true;
     };
     const acceptResponse = result => {
-      if (result?.error) throw apiError(result.error);
+      if (!result || typeof result !== 'object' || (Array.isArray(result) && apiType !== 'gemini_generate_content')) {
+        throw retryableError('AI 响应格式不正确');
+      }
+      if (result.error) throw apiError(result.error);
       if (apiType === 'responses') {
         if (result.status !== 'completed') {
           if (result.status === 'failed') throw apiError(result.error || {});
@@ -156,6 +159,7 @@ const AIStream = {
         }
         (result.output || []).forEach(responseItem);
       } else if (apiType === 'anthropic_messages') {
+        if (!result.stop_reason) throw retryableError('Claude 未返回结束原因');
         stopReason(result.stop_reason, ['end_turn', 'stop_sequence']);
         (result.content || []).forEach(claudeBlock);
       } else if (apiType === 'gemini_generate_content') {
@@ -164,6 +168,7 @@ const AIStream = {
       } else {
         const choice = result.choices?.[0];
         if (choice?.message?.refusal) throw new Error(`AI 拒绝回答：${choice.message.refusal}`);
+        if (!choice?.finish_reason) throw retryableError('模型未返回结束原因');
         stopReason(choice?.finish_reason, ['stop']);
         chatThoughts(choice?.message || {}, true);
         fullContent(choice?.message?.content);
@@ -174,6 +179,7 @@ const AIStream = {
       publishChatThoughts();
     };
     const processEvent = event => {
+      if (!event || typeof event !== 'object' || Array.isArray(event)) throw retryableError('AI 流式响应格式不正确');
       if (event.error) throw apiError(event.error);
       if (event.type === 'error') throw apiError(event.error || event);
       if (event.usage) usage = { ...usage, ...event.usage };
@@ -195,8 +201,7 @@ const AIStream = {
         if (event.type === 'response.failed') throw apiError(event.response?.error || {});
         if (event.type === 'response.incomplete') throw retryableError(event.response?.incomplete_details?.reason || 'Responses 请求未完成');
         if (event.type === 'response.completed') {
-          if (event.response) acceptResponse(event.response);
-          terminal = true;
+          acceptResponse(event.response);
         }
       } else if (apiType === 'anthropic_messages') {
         if (event.type === 'message_start') {
@@ -217,8 +222,11 @@ const AIStream = {
           }
           if (delta.type === 'signature_delta' && block) block.signature = (block.signature || '') + delta.signature;
         }
-        if (event.type === 'message_delta') stopReason(event.delta?.stop_reason, ['end_turn', 'stop_sequence']);
-        if (event.type === 'message_stop') terminal = true;
+        if (event.type === 'message_delta' && event.delta?.stop_reason) {
+          finishReason = event.delta.stop_reason;
+          stopReason(finishReason, ['end_turn', 'stop_sequence']);
+        }
+        if (event.type === 'message_stop' && finishReason) terminal = true;
       } else if (apiType === 'gemini_generate_content') geminiResponse(event);
       else {
         const choice = event.choices?.[0];
@@ -260,11 +268,13 @@ const AIStream = {
     };
     return {
       acceptResponse,
+      get complete() { return terminal; },
       feed(chunk) {
         buffer += chunk;
         let match;
         while ((match = /\r?\n\r?\n/.exec(buffer))) {
           this.frame(buffer.slice(0, match.index));
+          if (terminal) { buffer = ''; break; }
           buffer = buffer.slice(match.index + match[0].length);
         }
       },
@@ -281,8 +291,9 @@ const AIStream = {
         if (!terminal || (apiType === 'chat_completions' && finishReason !== 'stop')) throw retryableError('AI 流式响应未正常完成');
         if (inThink) throw retryableError('AI 思考内容未正常结束');
         answer('chat', contentBuffer); contentBuffer = '';
-        if (!result().text.trim()) throw retryableError('AI API 未返回回复文本');
-        return result().text;
+        const { text } = result();
+        if (!text.trim()) throw retryableError('AI API 未返回回复文本');
+        return text;
       },
       result
     };
@@ -299,17 +310,23 @@ const AIStream = {
     if (!body?.getReader) throw Object.assign(new Error('AI API 未返回可读取的数据流'), { retryable: true });
     const reader = body.getReader(), decoder = new TextDecoder();
     const parser = this.createParser(apiType, onDelta, onThought);
+    let closed = false, size = 0;
     try {
-      while (true) {
+      while (!parser.complete) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done) { closed = true; break; }
+        size += value.byteLength;
+        if (size > 16 * 1024 * 1024) throw new Error('模型响应过长');
         onActivity?.(value?.byteLength || 0);
         parser.feed(decoder.decode(value, { stream: true }));
       }
       parser.feed(decoder.decode());
       parser.finish();
       return parser.result();
-    } finally { reader.releaseLock(); }
+    } finally {
+      if (!closed) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
   },
 
   async consume(body, apiType, onDelta, onThought, onActivity) {
