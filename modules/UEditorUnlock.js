@@ -8,6 +8,7 @@ const UEditorUnlock = {
       const script = document.createElement('script');
       script.src = chrome.runtime.getURL('injected.js');
       script.onload = function() { this.remove(); };
+      script.onerror = () => { script.remove(); GlobalLogger.error('页面编辑器脚本加载失败'); };
       
       const parent = document.head || document.documentElement;
       if (parent) {
@@ -20,7 +21,7 @@ const UEditorUnlock = {
         }, { once: true });
       }
     } catch (err) {
-      // GlobalLogger.error('Failed to inject UEditor unlock script', err.message);
+      GlobalLogger.error('编辑器初始化失败', err.message);
     }
   },
 
