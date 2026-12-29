@@ -1,14 +1,5 @@
 // Provider request client.
 const AIApi = {
-  DEFAULT_CONFIG: {
-    profileId: 'default',
-    profileName: '默认模型',
-    baseUrl: 'https://api.openai.com/v1',
-    path: '/chat/completions',
-    apiKey: '',
-    model: ''
-  },
-
   buildPrompt(questions) {
     const payload = {
       questions: questions.map((question, index) => ({
@@ -44,9 +35,9 @@ const AIApi = {
 
   requestText(request, questions = request.context) {
     if (request.mode !== 'chat') {
-      const keys = new Set(request.target.map(q => `${q.index}:${q.id}`));
-      const extra = request.context.filter(q => !keys.has(`${q.index}:${q.id}`));
-      return `${this.buildPrompt(request.target)}\n\n辅助题目上下文：\n${JSON.stringify(extra, null, 2)}\n\n请解答作答目标。`;
+      const keys = new Set(request.target.map(q => q.questionKey));
+      const extra = request.context.filter(q => !keys.has(q.questionKey));
+      return `${this.buildPrompt(request.target)}\n\n辅助题目上下文：\n${this.buildPrompt(extra)}\n\n请解答作答目标。`;
     }
     const indices = keys => this.questionIndices(keys, questions).join('、');
     const reference = indices(request.referenceKeys || request.context.map(q => q.questionKey || `${q.index}:${q.id}`));
@@ -90,20 +81,19 @@ const AIApi = {
   },
 
   normalizeConfig(config = {}) {
-    return AIConfig.normalize({ ...this.DEFAULT_CONFIG, ...config, path: config.path || AIConfig.defaultPath(config.apiType) });
+    return AIConfig.normalize(config);
   },
 
   async loadConfig() {
     const data = await chrome.storage.local.get(['aiProfiles', 'activeAiProfileId', 'aiConfig']);
-    const profiles = Array.isArray(data.aiProfiles) ? data.aiProfiles : [];
-    const activeProfile = profiles.find(profile => profile.id === data.activeAiProfileId) || profiles[0] || data.aiConfig || {};
-    return this.normalizeConfig(activeProfile);
+    return AIConfig.selected(data) || this.normalizeConfig();
   },
 
   validateConfig(config) {
     if (!config.baseUrl) {
       throw new Error('请先配置 AI API 地址');
     }
+    AIConfig.endpoint(config.baseUrl);
     if (!config.apiKey) {
       throw new Error('请先配置 AI API 密钥');
     }
@@ -154,70 +144,29 @@ const AIApi = {
     return fenced ? fenced[1].trim() : trimmed;
   },
 
-  normalizeChoiceLetter(value = '') {
-    const text = String(value || '').trim().toUpperCase();
-    const match = text.match(/[A-Z]/);
-    return match ? match[0] : '';
-  },
-
-  normalizeChoiceLetters(value) {
-    if (Array.isArray(value)) {
-      return Array.from(new Set(value.map(item => this.normalizeChoiceLetter(item)).filter(Boolean)));
+  normalizeAnswerEntry(entry, question, index) {
+    const base = { questionIndex: index + 1, type: question.type };
+    const invalid = () => { throw AIAnswerValidate.error(`第 ${index + 1} 题的答案格式不正确`); };
+    const field = question.type === 'matching' ? 'pairs'
+      : ['sorting', 'fill_blank', 'multiple_choice'].includes(question.type) ? 'answers' : 'answer';
+    if (['answer', 'answers', 'pairs'].some(key => key !== field && key in entry)) invalid();
+    const value = entry[field];
+    const letter = item => typeof item === 'string' && /^[A-Z]$/.test(item);
+    if (field === 'pairs') {
+      if (!Array.isArray(value) || !value.every(pair => typeof pair?.left === 'string' && letter(pair.right))) invalid();
+      return { ...base, pairs: value };
     }
-
-    const text = String(value || '').toUpperCase();
-    const letters = text.match(/[A-Z]/g) || [];
-    return Array.from(new Set(letters));
-  },
-
-  normalizeAnswerEntry(entry = {}, question, index) {
-    const base = {
-      questionIndex: index + 1,
-      type: question.type
-    };
-
-    switch (question.type) {
-      case 'sorting':
-      case 'matching': {
-        const normalized = question.type === 'sorting'
-          ? { ...base, answers: Array.isArray(entry.answers) ? entry.answers.map(value => String(value ?? '').trim().toUpperCase()) : [] }
-          : { ...base, pairs: Array.isArray(entry.pairs) ? entry.pairs.map(pair => ({
-              left: String(pair?.left ?? '').trim(),
-              right: String(pair?.right ?? '').trim().toUpperCase()
-            })) : [] };
-        const error = DropdownQuestions.validateAnswer(question, normalized);
-        return error ? { ...normalized, error } : normalized;
+    if (field === 'answers') {
+      if (!Array.isArray(value)) invalid();
+      if (question.type === 'fill_blank') {
+        if (value.length > question.blankCount || !value.every(item => typeof item === 'string')) invalid();
+        return { ...base, answers: value.map(item => item.trim()) };
       }
-      case 'fill_blank': {
-        const answers = Array.isArray(entry.answers)
-          ? entry.answers.map(item => String(item ?? '').trim())
-          : [String(entry.answer ?? '').trim()].filter(Boolean);
-        const normalized = answers.slice(0, question.blankCount || answers.length);
-        while (normalized.length < (question.blankCount || 0)) {
-          normalized.push('');
-        }
-        return { ...base, answers: normalized };
-      }
-
-      case 'multiple_choice': {
-        const answers = this.normalizeChoiceLetters(entry.answers || entry.answer);
-        return { ...base, answers };
-      }
-
-      case 'single_choice': {
-        const answer = this.normalizeChoiceLetter(entry.answer || entry.answers?.[0]);
-        return { ...base, answer };
-      }
-
-      case 'programming':
-        return { ...base, answer: String(entry.answer ?? entry.answers?.[0] ?? '') };
-      case 'short_answer':
-      default:
-        return {
-          ...base,
-          answer: String(entry.answer ?? entry.answers?.[0] ?? '').trim()
-        };
+      if (!value.every(letter)) invalid();
+      return { ...base, answers: value };
     }
+    if (typeof value !== 'string' || (question.type === 'single_choice' && !letter(value))) invalid();
+    return { ...base, answer: question.type === 'programming' ? value : value.trim() };
   },
 
   choiceLabels(question) {
@@ -228,6 +177,9 @@ const AIApi = {
   validateAnswer(answer, question) {
     if (answer.error) return answer.error;
     const labels = this.choiceLabels(question);
+    if (['single_choice', 'multiple_choice'].includes(question.type) && new Set(labels).size !== labels.length) {
+      return '题目选项编号重复';
+    }
     if (question.type === 'single_choice') {
       return labels.includes(answer.answer) ? '' : '单选答案不在题目选项中';
     }
@@ -237,10 +189,9 @@ const AIApi = {
       return answer.answers.every(value => labels.includes(value)) ? '' : '多选答案包含题目中不存在的选项';
     }
     if (question.type === 'fill_blank') {
-      const values = Array.isArray(answer.answers)
-        ? answer.answers.map(value => String(value ?? '').trim()) : [];
+      const values = answer.answers;
       // Allow partial answers: unfilled blanks stay empty for manual work.
-      return values.length > 0 && values.length <= question.blankCount && values.some(Boolean)
+      return Array.isArray(values) && values.length <= question.blankCount && values.some(Boolean)
         ? '' : '填空答案数量不完整';
     }
     if (question.type === 'sorting' || question.type === 'matching') {
