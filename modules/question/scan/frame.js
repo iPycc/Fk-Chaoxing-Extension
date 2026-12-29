@@ -1,195 +1,112 @@
+// Frame positions join one scan. Writes target the exact browser document.
 const QuestionFrame = {
-  requestType: 'FK_QUESTION_SCAN_REQUEST',
-  resultType: 'FK_QUESTION_SCAN_RESULT',
-  applyType: 'FK_QUESTION_APPLY_REQUEST',
-  appliedType: 'FK_QUESTION_APPLY_RESULT',
-  cancelType: 'FK_QUESTION_APPLY_CANCEL',
-  installed: false,
-  bridgeId: Math.random().toString(36).slice(2),
   localQuestions: new Map(),
-  owners: new Map(),
-  replies: new Map(),
   inbound: new Map(),
-  frameScopes: new WeakMap(),
-  nextFrameScope: 0,
-
-  scope(frame) {
-    if (!this.frameScopes.has(frame)) this.frameScopes.set(frame, `${this.bridgeId}:frame${++this.nextFrameScope}`);
-    return this.frameScopes.get(frame);
-  },
-
-  allowed(origin) {
-    try {
-      const host = new URL(origin).hostname.toLowerCase();
-      return host === 'chaoxing.com' || host.endsWith('.chaoxing.com') ||
-        host === 'xuexitong.com' || host.endsWith('.xuexitong.com');
+  path(view) {
+    const parts = [];
+    while (view !== view.top) {
+      const parent = view.parent;
+      let i = 0;
+      while (i < parent.length && parent[i] !== view) i++;
+      if (i === parent.length) throw new Error('题目框架已移除');
+      parts.unshift(i);
+      view = parent;
     }
-    catch (_) { return false; }
+    return parts.join('.');
   },
-
-  origin(frame) {
+  allowed(frame) {
     try {
-      const origin = new URL(frame.getAttribute('src') || frame.src, frame.ownerDocument.baseURI).origin;
-      return this.allowed(origin) ? origin : '';
-    } catch (_) { return ''; }
+      const url = new URL(frame.getAttribute('src') || frame.src, frame.ownerDocument.baseURI);
+      return /^https?:$/.test(url.protocol) && /(^|\.)(chaoxing|xuexitong)\.com$/i.test(url.hostname);
+    } catch { return false; }
   },
-
-  scan(frame, token, timeoutMs = 2000) {
-    const origin = this.origin(frame);
-    if (!origin) return Promise.resolve({ sections: [], pending: 0 });
-    if (!frame.contentWindow) return Promise.resolve({ sections: [], pending: 1 });
-    const scope = this.scope(frame);
-    const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-    return new Promise(resolve => {
-      let done = false;
-      const finish = value => {
-        if (done) return;
-        done = true;
-        clearTimeout(timer);
-        window.removeEventListener('message', receive);
-        resolve(value);
-      };
-      const receive = event => {
-        const data = event.data;
-        if (event.source !== frame.contentWindow || event.origin !== origin || data?.type !== this.resultType ||
-            data.requestId !== requestId || data.token !== token) return;
-        const sections = (Array.isArray(data.sections) ? data.sections : []).map(section => ({ ...section,
-          questions: (section.questions || []).map((question, index) => {
-            if (question.remote) this.owners.set(question.remote, { source: event.source, origin: event.origin });
-            // A child cannot discover its full cross-origin frame path. Local
-            // question IDs therefore need the receiving iframe's identity too.
-            return { ...question, questionKey: `${scope}/${question.questionKey || question.id || `item${index}`}`, frameRemote: true };
-          }) }));
-        finish({ sections, pending: data.pendingFrames || 0,
-          loadingFrames: data.loadingFrames || 0, encryptedNodes: data.encryptedNodes || 0,
-          incompleteQuestions: data.incompleteQuestions || 0 });
-      };
-      window.addEventListener('message', receive);
-      const timer = setTimeout(() => finish({ sections: [], pending: 1 }), timeoutMs);
-      try { frame.contentWindow.postMessage({ type: this.requestType, requestId, token }, origin); }
-      catch (_) { finish({ sections: [], pending: 1 }); }
-    });
+  async exportFrame() {
+    if (window === window.top || !this.installed) return null;
+    try { if (window.parent.document) return null; } catch { /* Cross-origin subtree. */ }
+    const path = this.path(window);
+    const result = await QuestionCollector.collectOnce(document, { remote: true });
+    const locals = new Map();
+    const sections = result.sections.map(section => ({ header: section.header,
+      questions: section.questions.map(question => {
+        locals.set(question.questionKey, question);
+        return QuestionSnapshot.question(question);
+      }) }));
+    this.localQuestions = locals;
+    return { ...result, sections, path };
   },
-
-  editorState(question) {
-    const current = question && AIAnswerCore.parseQuestionContainer(question.container, question.docRef, question.sectionHeader);
-    return JSON.stringify(current?.existingAnswer ?? null);
+  async scan(frames) {
+    if (!frames.length) return [];
+    const response = await this.send({ action: 'scanQuestionFrames' }, 2500).catch(() => null);
+    const results = new Map(response?.frames?.map(frame => [frame.result.path, frame]));
+    const collect = path => {
+      const frame = results.get(path);
+      if (!frame?.documentId) return [{ sections: [], pendingFrames: 1 }];
+      results.delete(path);
+      const { result, documentId } = frame;
+      for (const section of result.sections) for (const question of section.questions) {
+        question.remote = { documentId, key: question.questionKey };
+        question.questionKey = `${documentId}/${question.questionKey}`;
+      }
+      return [result, ...result.children.flatMap(collect)];
+    };
+    return frames.flatMap(frame => frame.contentWindow ? collect(this.path(frame.contentWindow)) : [{ sections: [], pendingFrames: 1 }]);
   },
-
-  async applyLocal(question, data, signal) {
-    const snap = data.snap;
-    const current = question && AIAnswerCore.parseQuestionContainer(question.container, question.docRef, question.sectionHeader);
-    const same = current && current.id === snap.id && current.title === snap.title && current.type === snap.type &&
-      QuestionContainers.sameContext(current, snap) &&
-      JSON.stringify(current.options) === JSON.stringify(snap.options) &&
-      JSON.stringify(current.existingAnswer) === JSON.stringify(snap.existingAnswer) &&
-      (snap.type !== 'programming' || current.answerDraft === snap.answerDraft) &&
-      JSON.stringify(current.matchingGroups) === JSON.stringify(snap.matchingGroups) &&
-      this.editorState(question) === data.editorState;
-    if (!same) throw new Error('题目或答题区已变化，请刷新后重新生成');
-    signal.throwIfAborted();
-    const result = await AIAnswerCore.applyAnswerToQuestion(question, data.answer,
-      { signal, timeoutSeconds: data.timeoutSeconds });
-    signal.throwIfAborted();
-    if (!result?.ok) return result;
-    const updated = AIAnswerCore.parseQuestionContainer(question.container, question.docRef, question.sectionHeader);
-    if (updated) Object.assign(question, updated);
-    return { ...result,
-      question: { ...QuestionSnapshot.question(question), questionKey: snap.questionKey,
-        index: snap.index, remote: data.remote },
-      editorState: this.editorState(question) };
-  },
-
-  apply(remote, snap, answer, { signal, timeoutSeconds } = {}) {
-    const target = this.owners.get(remote);
-    if (!target) return Promise.reject(new Error('题目所在页面已失效，请刷新题目'));
-    const requestId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        this.replies.delete(requestId);
-        signal?.removeEventListener('abort', cancel);
+  async send(message, timeoutMs, signal) {
+    signal?.throwIfAborted();
+    let timer, cancel;
+    const stopped = new Promise((_, reject) => {
+      cancel = () => {
+        if (message.requestId) chrome.runtime.sendMessage({ action: 'cancelQuestionWrite',
+          remote: message.remote, requestId: message.requestId }).catch(() => {});
+        reject(signal?.reason || Object.assign(new Error('题目框架响应超时'), { examSaveError: Boolean(message.snap?.exam) }));
       };
-      const cancel = () => {
-        cleanup();
-        target.source.postMessage({ type: this.cancelType, requestId }, target.origin);
-        reject(signal?.reason || new DOMException('已停止填写', 'AbortError'));
-      };
-      const timer = setTimeout(() => {
-        cleanup();
-        target.source.postMessage({ type: this.cancelType, requestId }, target.origin);
-        reject(Object.assign(new Error('iframe 填写或暂存超时'), { examSaveError: Boolean(snap.exam) }));
-      }, AIConfig.normalizeTimeoutSeconds(timeoutSeconds) * 1000);
+      timer = setTimeout(cancel, timeoutMs);
       signal?.addEventListener('abort', cancel, { once: true });
-      this.replies.set(requestId, { target, resolve, reject, cleanup });
-      target.source.postMessage({ type: this.applyType, requestId, remote, snap, answer,
-        editorState: snap.editorState, timeoutSeconds }, target.origin);
     });
+    try { return await Promise.race([chrome.runtime.sendMessage(message), stopped]); }
+    finally { clearTimeout(timer); signal?.removeEventListener('abort', cancel); }
   },
-
-  async handleApply(event, data) {
-    const controller = new AbortController();
-    this.inbound.set(data.requestId, controller);
-    try {
-      const local = this.localQuestions.get(data.remote);
-      const result = local
-        ? await this.applyLocal(local, data, controller.signal)
-        : await this.apply(data.remote, data.snap, data.answer,
-          { signal: controller.signal, timeoutSeconds: data.timeoutSeconds });
-      event.source.postMessage({ type: this.appliedType, requestId: data.requestId,
-        ok: Boolean(result?.ok), result }, event.origin);
-    } catch (error) {
-      event.source.postMessage({ type: this.appliedType, requestId: data.requestId, ok: false,
-        error: error.message, examSaveError: error.examSaveError === true }, event.origin);
-    } finally { this.inbound.delete(data.requestId); }
+  async apply(remote, snap, answer, { signal, timeoutSeconds } = {}) {
+    const requestId = AIAnswerEnvelope.token();
+    const response = await this.send({ action: 'writeQuestion', remote, snap, answer, timeoutSeconds, requestId },
+      AIConfig.normalizeTimeoutSeconds(timeoutSeconds) * 1000, signal);
+    if (response?.error || !response?.result) throw Object.assign(new Error(response?.error || '题目所在页面已失效'),
+      { examSaveError: response?.examSaveError === true });
+    return response.result;
   },
-
+  async applyLocal(data, signal) {
+    const { snap, remote } = data;
+    const question = this.localQuestions.get(remote.key);
+    if (!question || snap.questionKey !== `${remote.documentId}/${remote.key}` || question.id !== snap.id ||
+        !QuestionSnapshot.same({ ...question, questionKey: snap.questionKey }, snap)) {
+      throw new Error('题目已变化，请刷新后重新生成');
+    }
+    const result = await AIAnswerCore.applyAnswerToQuestion(question, data.answer, { signal, timeoutSeconds: data.timeoutSeconds });
+    if (!result.ok) return result;
+    const current = AIAnswerCore.parseQuestionContainer(question.container, question.docRef, question.sectionHeader);
+    this.localQuestions.set(remote.key, current);
+    return { ...result, question: { ...QuestionSnapshot.question(current), questionKey: snap.questionKey, index: snap.index, remote },
+      editorState: JSON.stringify(current.existingAnswer ?? null) };
+  },
   install() {
     if (this.installed) return;
     this.installed = true;
-    window.addEventListener('message', async event => {
-      const data = event.data;
-      if (!data?.type || !this.allowed(event.origin)) return;
-
-      if (data.type === this.appliedType) {
-        const pending = this.replies.get(data.requestId);
-        if (!pending || event.source !== pending.target.source || event.origin !== pending.target.origin) return;
-        pending.cleanup();
-        if (data.ok) pending.resolve(data.result);
-        else pending.reject(Object.assign(new Error(data.error || 'iframe 写入失败'),
-          { examSaveError: data.examSaveError === true }));
+    if (window === window.top) return;
+    chrome.runtime.onMessage.addListener((message, sender, reply) => {
+      if (sender.id !== chrome.runtime.id || sender.tab || !message.requestId) return;
+      if (message.action === 'cancelQuestionWrite') {
+        this.inbound.get(message.requestId)?.abort();
+        reply({ cancelled: true });
         return;
       }
-
-      if (event.source !== window.parent) return;
-      if (data.type === this.cancelType) {
-        this.inbound.get(data.requestId)?.abort();
-        return;
-      }
-      if (data.type === this.applyType) {
-        await this.handleApply(event, data);
-        return;
-      }
-      if (data.type !== this.requestType || !data.requestId || !data.token) return;
-
-      const parser = typeof AIAnswerCore !== 'undefined'
-        ? (container, doc, header) => AIAnswerCore.parseQuestionContainer(container, doc, header) : null;
-      const result = await QuestionCollector.collectOnce(document, { parser });
-      const sections = result.sections.map(section => ({ header: section.header,
-        questions: section.questions.map((question, index) => {
-          let remote = question.remote;
-          if (!remote) {
-            remote = `${this.bridgeId}:${question.questionKey || index}`;
-            this.localQuestions.set(remote, question);
-          }
-          return { ...QuestionSnapshot.question(question), remote,
-            editorState: question.editorState ?? this.editorState(question) };
-        }) }));
-      event.source.postMessage({ type: this.resultType, requestId: data.requestId, token: data.token,
-        sections, pendingFrames: result.pendingFrames, loadingFrames: result.loadingFrames,
-        encryptedNodes: result.encryptedNodes, incompleteQuestions: result.incompleteQuestions }, event.origin);
+      if (message.action !== 'writeQuestion') return;
+      const controller = new AbortController();
+      this.inbound.set(message.requestId, controller);
+      this.applyLocal(message, controller.signal).then(result => reply({ result }),
+        error => reply({ error: error.message, examSaveError: error.examSaveError === true }))
+        .finally(() => this.inbound.delete(message.requestId));
+      return true;
     });
   }
 };
-
 FK.question.scan.frame = QuestionFrame;

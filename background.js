@@ -6,6 +6,7 @@ importScripts('modules/ai/net/image.js');
 importScripts('modules/ai/net/model.js');
 importScripts('modules/ai/net/stream.js');
 importScripts('modules/ai/net/timeout.js');
+importScripts('modules/ai/fill/exam.js');
 
 // Background Service Worker - 处理 API 请求和后台任务
 
@@ -30,9 +31,54 @@ chrome.runtime.onInstalled.addListener(async ({ reason }) => {
 });
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || !request) return;
+  if (request.action === 'saveExam' || request.action === 'cancelExamSave') {
+    if (!sender.tab?.id || !sender.documentId) return;
+    const target = { tabId: sender.tab.id, documentIds: [sender.documentId] };
+    const call = request.action === 'saveExam'
+      ? { func: saveExamInPage, args: [request.request] }
+      : { func: name => window.dispatchEvent(new Event(name)), args: [request.cancelEvent] };
+    chrome.scripting.executeScript({ target, world: 'MAIN', ...call })
+      .then(results => sendResponse(results[0]?.result), error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (['scanQuestionFrames', 'writeQuestion', 'cancelQuestionWrite', 'frameLog'].includes(request.action)) {
+    if (!sender.tab?.id) return;
+    const tabId = sender.tab.id;
+    if (request.action === 'frameLog') {
+      if (!sender.frameId) return;
+      chrome.tabs.sendMessage(tabId, request, { frameId: 0 }).then(sendResponse, () => sendResponse({ success: false }));
+      return true;
+    }
+    if (sender.frameId !== 0) return;
+    const operation = request.action === 'scanQuestionFrames'
+      ? chrome.scripting.executeScript({ target: { tabId, allFrames: true },
+          func: () => globalThis.FK?.question.scan.frame?.exportFrame() ?? null })
+          .then(frames => ({ frames: frames.filter(frame => frame.result?.path) }))
+      : chrome.tabs.sendMessage(tabId, request, { documentId: request.remote.documentId });
+    operation.then(sendResponse, error => sendResponse({ error: error.message }));
+    return true;
+  }
+  if (request.type === 'CHECK_HOST_PERMISSION') {
+    chrome.permissions.contains({ origins: [request.origin] })
+      .then(granted => sendResponse({ granted }), () => sendResponse({ granted: false }));
+    return true;
+  }
+  if (request.type === 'OPEN_AUTH_PAGE') {
+    const url = chrome.runtime.getURL(`settings.html?authorize=${encodeURIComponent(request.origin || '')}`);
+    chrome.tabs.create({ url }).then(() => sendResponse({ ok: true }), error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (request.type === 'AI_TEST_CONNECTION') {
+    callAIAPI(request.data, false)
+      .then(result => sendResponse({ success: true, data: result.text, details: result }))
+      .catch(error => sendResponse({ success: false, error: error.message }));
+    return true;
+  }
   if (request.type === 'AI_API_REQUEST') {
     log.info('Received AI API request');
-    callAIAPI(request.data)
+    const isExtensionPage = !sender.tab || Boolean(sender.url?.startsWith(chrome.runtime.getURL('')));
+    callAIAPI(request.data, !isExtensionPage)
       .then(result => {
         log.info('AI API request successful');
         sendResponse({ success: true, data: result.text, details: result });
@@ -45,25 +91,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   } else if (request.action === 'updateBadge') {
     // Only the top frame owns the tab badge. Child-frame partial counts must
     // never overwrite the stable page snapshot.
-    try {
-      if (sender.tab?.id && (sender.frameId ?? 0) === 0) {
-        chrome.action.setBadgeText({
-          text: Number.isInteger(request.count) && request.count > 0 ? String(request.count) : '',
-          tabId: sender.tab.id
-        });
-        chrome.action.setBadgeBackgroundColor({
-          color: '#f53f3f', // 红色背景比较醒目
-          tabId: sender.tab.id
-        });
-        sendResponse({ success: true });
-      } else sendResponse({ success: false, ignored: true });
-    } catch (e) {
-      log.error('Update badge error: ' + e.message);
-    }
+    if (!sender.tab?.id || sender.frameId !== 0) return;
+    const tabId = sender.tab.id;
+    Promise.all([
+      chrome.action.setBadgeText({ tabId, text: Number.isInteger(request.count) && request.count > 0 ? String(request.count) : '' }),
+      chrome.action.setBadgeBackgroundColor({ tabId, color: '#f53f3f' })
+    ]).then(() => sendResponse({ success: true }), () => sendResponse({ success: false }));
+    return true;
   }
 });
 
 chrome.runtime.onConnect.addListener(port => {
+  if (port.sender?.id !== chrome.runtime.id) return;
   if (['AI_MODEL_QUERY', 'AI_MODEL_INFO'].includes(port.name)) {
     let controller, finished = false;
     const complete = message => {
@@ -125,6 +164,25 @@ chrome.runtime.onConnect.addListener(port => {
   });
 });
 
+async function selectedProfile(expected, profileId) {
+  const data = await chrome.storage.local.get(['aiProfiles', 'activeAiProfileId', 'aiConfig']);
+  const active = AIConfig.selected(data);
+  if (!active) throw new Error('请先在插件弹窗配置 AI 模型');
+  const current = active;
+  if ((profileId && current.id !== profileId) || (expected &&
+      (AIConfig.contextIdentity(current) !== AIConfig.contextIdentity(AIConfig.normalize(expected)) ||
+        current.apiKey !== expected.apiKey))) throw new Error('模型配置已变化，请重新选择模型');
+  return current;
+}
+
+function safeError(error, config) {
+  let message = String(error?.message || '模型请求失败');
+  if (config.apiKey) message = message.replaceAll(config.apiKey, '[已隐藏]');
+  return Object.assign(new Error(message.slice(0, 500)), {
+    name: error?.name || 'Error', retryable: error?.retryable === true, contextLimit: error?.contextLimit === true
+  });
+}
+
 async function streamDialogueReply(messages, reasoningEffort, controller, onDelta, onThought, profileId, timeoutSettings, requestConfig) {
   if (!Array.isArray(messages) || !messages.length ||
       messages.some(item => !['system', 'user', 'assistant'].includes(item?.role) || !validMessageContent(item))) {
@@ -132,20 +190,11 @@ async function streamDialogueReply(messages, reasoningEffort, controller, onDelt
   }
   if (!AIConfig.efforts.includes(reasoningEffort)) throw new Error('不支持的思考等级');
 
-  const data = await chrome.storage.local.get(['aiProfiles', 'activeAiProfileId', 'aiConfig']);
-  const profiles = Array.isArray(data.aiProfiles) ? data.aiProfiles : [];
-  const active = requestConfig || (profileId
-    ? profiles.find(item => item.id === profileId)
-    : profiles.find(item => item.id === data.activeAiProfileId) || profiles[0] || data.aiConfig);
-  if (profileId && !active) throw new Error('所选模型配置已删除，请重新选择');
-  if (!active) throw new Error('请先在插件弹窗配置 AI 模型');
+  const active = await selectedProfile(requestConfig, profileId);
   const config = normalizeApiConfig({ ...active, reasoningEffort });
   if (!config.baseUrl || !config.apiKey || !config.model) throw new Error('当前 AI 模型配置不完整');
   const apiUrl = new URL(buildApiUrl(config, true));
-  if (!['https:', 'http:'].includes(apiUrl.protocol)) throw new Error('AI API 地址必须使用 HTTP 或 HTTPS');
-  if (!await chrome.permissions.contains({ origins: [`${apiUrl.origin}/*`] })) {
-    throw new Error('尚未授权模型 API 域名，请在插件弹窗重新保存或切换模型以授权');
-  }
+  await AIProtocol.authorized(apiUrl, config);
 
   const settings = AIBatchConfig.normalize({ ...(await AIConfig.loadBatchSettings()), ...(timeoutSettings || {}) });
   controller.signal.throwIfAborted();
@@ -155,9 +204,8 @@ async function streamDialogueReply(messages, reasoningEffort, controller, onDelt
     const maxOutputTokens = await AIModelQuery.prepare(config, controller.signal);
     preparedMessages = await AIImages.prepareMessages(config, messages, controller.signal);
     controller.signal.throwIfAborted();
-    const response = await fetch(apiUrl.toString(), {
+    const response = await AIProtocol.request(apiUrl, config, {
       method: 'POST',
-      headers: AIProtocol.headers(config),
       body: JSON.stringify(buildRequestBody(config, preparedMessages, true, maxOutputTokens)),
       signal: controller.signal
     });
@@ -172,7 +220,7 @@ async function streamDialogueReply(messages, reasoningEffort, controller, onDelt
   } catch (err) {
     if (timeout.kind) throw timeout.error();
     if (err instanceof TypeError) err.retryable = true;
-    throw err;
+    throw safeError(err, config);
   } finally {
     preparedMessages = null;
     timeout.stop();
@@ -184,19 +232,17 @@ function normalizeApiConfig(config = {}) {
 }
 
 function buildApiUrl(config, stream = false) {
-  try {
-    return AIProtocol.url(config, stream);
-  } catch (err) {
-    throw new Error('AI API 地址格式不正确，请检查配置');
-  }
+  return AIProtocol.url(config, stream);
 }
 
 async function callOpenAICompatibleAPI(data) {
   return (await callAIAPI(data)).text;
 }
 
-async function callAIAPI(data) {
-  const config = normalizeApiConfig(data.config || data);
+async function callAIAPI(data, fromPage = false) {
+  const config = fromPage ? await selectedProfile(data.config) : normalizeApiConfig(data.config || data);
+  const apiUrl = buildApiUrl(config);
+  await AIProtocol.authorized(apiUrl, config);
 
   if (!config.baseUrl) {
     throw new Error('请先配置 AI API 地址');
@@ -218,9 +264,8 @@ async function callAIAPI(data) {
     const maxOutputTokens = await AIModelQuery.prepare(config, controller.signal);
     preparedMessages = await AIImages.prepareMessages(config, data.messages, controller.signal);
     controller.signal.throwIfAborted();
-    response = await fetch(buildApiUrl(config), {
+    response = await AIProtocol.request(apiUrl, config, {
       method: 'POST',
-      headers: AIProtocol.headers(config),
       body: JSON.stringify(buildRequestBody(config, preparedMessages, false, maxOutputTokens)),
       signal: controller.signal
     });
@@ -233,7 +278,7 @@ async function callAIAPI(data) {
   } catch (err) {
     if (timeout.kind) throw timeout.error();
     if (err instanceof TypeError) err.retryable = true;
-    throw err;
+    throw safeError(err, config);
   } finally {
     preparedMessages = null;
     timeout.stop();
@@ -241,7 +286,7 @@ async function callAIAPI(data) {
 }
 
 async function apiResponseError(response) {
-  const text = await response.text();
+  const text = new TextDecoder().decode(await AIProtocol.bytes(response, 16384, true));
   let payload;
   try { payload = JSON.parse(text); } catch (_) { /* Plain-text relay errors are also supported. */ }
   const error = AIConfig.apiError(payload?.error || text, response.status);
@@ -250,9 +295,9 @@ async function apiResponseError(response) {
 }
 
 async function readJsonResponse(response) {
-  try { return await response.json(); }
+  try { return JSON.parse(new TextDecoder().decode(await AIProtocol.bytes(response, 16 * 1024 * 1024))); }
   catch (err) {
-    if (err.name === 'AbortError') throw err;
+    if (!(err instanceof SyntaxError)) throw err;
     throw retryableError('API 返回内容不是合法 JSON');
   }
 }
@@ -295,7 +340,7 @@ async function queryModelList(requestConfig, controller, infoOnly = false) {
 
 async function queryModelInfo(requestConfig, controller) {
   if (!requestConfig?.model) return { maxInputTokens: null };
-  return queryModelList(requestConfig, controller, true);
+  return queryModelList(await selectedProfile(requestConfig), controller, true);
 }
 
 function extractResponseText(result, apiType) {
