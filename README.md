@@ -5,7 +5,9 @@ Chrome 扩展，为超星学习通提供一键复制、字体解密、AI 自动�
 好好学习天天向上！本插件仅供学习交流，使用者所产生的一切后果由使用者自行承担，与开发者无关。
 
 <p align="center">
-  <img src="示例.png" alt="Fk-Chaoxing 插件界面示例" width="380">
+  <img src="screenshots/popup.png" alt="扩展弹窗界面" width="320">
+  <img src="screenshots/ai-chat.png" alt="页面内 AI 对话与自动作答" width="680"><br><br>
+
 </p>
 
 ## 贡献
@@ -15,192 +17,68 @@ Chrome 扩展，为超星学习通提供一键复制、字体解密、AI 自动�
   <a href="https://github.com/Acidthing"><img src="https://avatars.githubusercontent.com/u/217921316?v=4" width="48" height="48" alt="Acidthing" title="Acidthing"></a>
   <a href="https://github.com/Flock-YT"><img src="https://avatars.githubusercontent.com/u/109157284?v=4" width="48" height="48" alt="Flock-YT" title="Flock-YT"></a>
   <a href="https://github.com/LLLeadstars"><img src="https://avatars.githubusercontent.com/u/238437846?v=4" width="48" height="48" alt="LLLeadstars" title="LLLeadstars"></a>
+  <a href="https://github.com/iPycc"><img src="https://avatars.githubusercontent.com/u/110518724?v=4" width="48" height="48" alt="iPycc" title="iPycc"></a>
+  <a href="https://github.com/jiuyuecat"><img src="https://avatars.githubusercontent.com/u/198922010?v=4" width="48" height="48" alt="jiuyuecat" title="jiuyuecat"></a>
+  <a href="https://github.com/zbc123852"><img src="https://avatars.githubusercontent.com/u/252767281?v=4" width="48" height="48" alt="zbc123852" title="zbc123852"></a>
 </p>
 
-## 功能特性
+## 核心功能
 
-- **解除限制**：解除复制/粘贴禁用、富文本编辑器限制、字体加密混淆
-- **页面内 AI 对话**：可将整页、一题或多题加入上下文；同一次回复携带本地校验的结构化答案，不再二次请求模型
-- **自动作答**：支持接入 OpenAI 兼容 API，批量识别并写入单选题、多选题、填空题、简答题、排序题、连线题及受支持的程序题编辑器
-- **程序题上下文**：读取答题区现有代码与注释，保留换行和缩进；答题区变化时拒绝覆盖
-- **多模型配置**：支持保存多个 AI 模型，可快速切换并执行连接测试
-- **独立提示词**：每个模型可编辑完整作答提示词和独立对话提示词，支持恢复默认及发送预览
-- **一键提取**：自动收集作业、考试、章节和随堂练习中的题目
-
-## 技术栈
-
-- Manifest V3
-- Manifest V3 经典内容脚本 + 分层命名空间
-- Shadow DOM 隔离样式
-- MutationObserver + postMessage 跨 iframe 通信
-- Chrome `storage.local` 本地配置持久化
-- Chrome `permissions` + `optional_host_permissions` 动态申请 AI 接口域名权限
-
-## 项目结构
-
-```
-Fk-Chaoxing-Extension/
-├── manifest.json              # 扩展权限、内容脚本与可选 Host 权限声明
-├── background.js              # 后台 Service Worker
-├── popup.html                 # 弹窗 UI 结构
-├── popup.css                  # 弹窗样式
-├── popup.js                   # 弹窗控制器
-├── injected.js                # 注入页面上下文
-├── modules/
-│   ├── app/                   # 命名空间、消息路由、启动入口
-│   ├── question/
-│   │   ├── model/             # 稳定题目键与快照
-│   │   ├── scan/              # 页面树、iframe 与稳定窗口
-│   │   ├── parse/             # 作业、考试与下拉题解析
-│   │   └── service/           # 唯一题目收集服务与诊断
-│   ├── ai/
-│   │   ├── config/            # 模型与批处理设置
-│   │   ├── net/               # 协议、流、图片与超时
-│   │   ├── answer/            # 单响应答案协议、校验与分片
-│   │   ├── chat/              # 页面对话与会话
-│   │   └── fill/              # 写入与验证
-│   ├── PasteEnabler.js        # 破解粘贴限制
-│   ├── CopyEnabler.js         # 字体解密
-│   └── UEditorUnlock.js       # 富文本编辑器解锁
-└── assets/
-    ├── TyprMd5.js
-    └── table.json
-```
+- **字体解密与限制解除**：自动还原 `font-cxsecret` 加密字体，解除复制、粘贴、选中和右键限制，UEditor 答题框可直接粘贴。
+- **提取所有题目**：穿透多层 iframe，等页面稳定后提取单选、多选、判断、填空、简答、排序、连线、程序题及组合题子题，保留图片，可一键复制，扩展图标显示题目数。
+- **页面内 AI 对话窗**：可勾选整页或部分题目，支持流式回复、思考过程展示、思考等级调节和上下文占用显示；可直接生成答案，也可先讨论再填入，填入时直接用本次回复的答案，不会再请求一次模型。
+- **自动填写与校验**：答案经本地校验后写入页面，用户手动改过的不会覆盖，写入失败会恢复原答案；程序题保留原有代码骨架和注释；考试页逐题暂存，**绝不自动交卷**。
+- **AI 情景对话辅助**：在情景对话页（`situationalDialogue`）一键生成可直接发送的回复草稿。
+- **多协议模型配置**：支持 OpenAI（Chat Completions / Responses）、Claude Messages、Gemini GenerateContent，可管理多个模型、拉取模型列表、编辑提示词，并设置分批题数、并发数、重试次数和超时。
 
 
-## 更新日志
+## 安装方法
 
-见 [CHANGELOG.md](CHANGELOG.md)
-
-## 快速开始
-
-### 一、安装插件
-
-1. 下载\克隆本仓库代码到本地
+1. Release下载最新版或克隆本仓库代码到本地
 2. 打开 Chrome 浏览器，访问 `chrome://extensions/`
-3. 开启右上角的"开发者模式"
-4. 点击"加载已解压的扩展程序"
-5. 选择本项目文件夹，点击"选择文件夹"
-6. 插件图标将出现在浏览器工具栏
+3. 开启右上角的 **开发者模式**
+4. 点击 **加载已解压的扩展程序**，选择本项目文件夹即可
 
+## 配置与使用
 
-### 二、配置 AI 模型
+### 1. 配置 AI 模型
 
-首次使用 AI 答题功能前，需要先配置 AI 模型。
+打开任意超星学习通页面，点击插件图标 → **打开作答页面**（或直接点页面右下角悬浮按钮），点击对话窗顶栏的配置图标即可进入「模型管理」添加模型：
 
-#### 步骤 1：打开插件配置
+- 填写 **显示名称**、**API 地址**、**API 密钥** 和 **模型 ID**（支持点击「拉取模型列表」自动获取，也可点击「测试连接」验证）。
+- 首次使用新域名时，浏览器会提示授权访问对应接口地址，确认即可。
 
-1. 点击浏览器工具栏上的插件图标
-2. 在弹出的面板中点击“配置”，进入总体设置，再打开“模型管理”并点击“添加”
+常用厂商接口参考：
 
-#### 步骤 2：填写 AI 配置
+| 厂商 | API 地址示例 | 接口协议 |
+|------|-------------|----------|
+| OpenAI | `https://api.openai.com/v1` | Responses |
+| DeepSeek | `https://api.deepseek.com` | Chat Completions |
+| Claude | `https://api.anthropic.com/v1` | Claude Messages |
+| Gemini | `https://generativelanguage.googleapis.com/v1beta` | Gemini GenerateContent |
+| Grok | `https://api.x.ai/v1` | Responses |
+| Kimi | `https://api.moonshot.cn/v1` | Chat Completions |
+| GLM | `https://open.bigmodel.cn/api/paas/v4` | Chat Completions |
+| Qwen | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Chat Completions |
 
-在模型编辑页填写以下信息：
+### 2. 开始答题
 
-| 配置项 | 说明 | 示例值 |
-|--------|------|--------|
-| **显示名称** | 给这个配置取个名字 | 答题助手 |
-| **API 地址** | AI 服务的 base URL | `https://xxx.com/v1` |
-| **API Key** | 你的 API 密钥 | `sk-xxxxxxxxxxxxxxxx` |
-| **模型选择** | 在同一个框内输入模型 ID，或点击右侧箭头选择已拉取的模型 | `model-id` |
-| **API 类型** | 每个模型配置独立选择协议 | `Chat Completions` / `Responses` / `Claude Messages` / `Gemini GenerateContent` |
-| **请求路径** | 随 API 类型切换标准路径，自定义路径保留 | `/chat/completions`、`/responses`、`/messages`、`/models/{model}:{method}` |
-| **默认思考等级** | 使用模型默认、不思考、Low、Medium、High、XHigh、Max | `High` |
-| **温度系数** | 0–2，可留空；Chat Completions 默认 `0.3`，Responses 默认留空；显式指定思考等级时禁用并省略 | `0.3` |
+- **直接生成并填写**：勾选要做的题目（默认全选），输入框留空，点击 **生成答案** 即可自动生成并写入页面；关闭「自动写入」时，可先看结果再点 **填入答案**。
+- **先讨论再填入**：在输入框输入问题并发送，AI 会结合已选题目和你讨论解题思路；确认答案后点击 **填入答案**，直接使用本次回复的本地缓存，不会二次扣费。
+- **调节思考强度**：点击输入框右下角的模型胶囊，拖动或滚轮调节思考等级（即时 / Low / Medium / High / XHigh / Max）。
+- **大题库分批**：默认每批 50 题、并发 4 批，可在「答题与权限」中按需调整。
 
-“使用模型默认”不指定思考强度。其余等级按接口协议原值透传：Chat Completions 使用 `reasoning_effort`，Responses 使用 `reasoning.effort`，Claude Messages 使用 `output_config.effort`，Gemini GenerateContent 使用 `thinkingConfig.thinkingLevel`。
+## 支持的页面
 
-“不思考”在兼容协议中发送 `none`，Claude 原生接口发送 `thinking.type: "disabled"`，Gemini 原生接口发送 `thinkingBudget: 0`。
-
-页面聊天使用流式请求；直接生成、连接测试等入口共用同一套协议适配和结果解析。Responses 使用 `store: false`
-
-
-| 厂商 | API 地址示例 | 协议与路径 |
-|------|-------------|------------|
-| OpenAI GPT | `https://api.openai.com/v1` | Responses，`/responses` |
-| DeepSeek | `https://api.deepseek.com` | Chat Completions，`/chat/completions` |
-| Claude | `https://api.anthropic.com/v1` | Claude Messages，`/messages` |
-| Gemini | `https://generativelanguage.googleapis.com/v1beta` | Gemini GenerateContent，`/models/{model}:{method}` |
-| Grok | `https://api.x.ai/v1` | Responses，`/responses` |
-| Kimi | `https://api.moonshot.cn/v1` | Chat Completions，`/chat/completions` |
-| GLM | `https://open.bigmodel.cn/api/paas/v4` | Chat Completions，`/chat/completions` |
-| Qwen | `https://dashscope.aliyuncs.com/compatible-mode/v1` | Chat Completions，`/chat/completions` |
-
-#### 步骤 3：保存与测试
-
-1. 点击“保存”即可保存有效配置，无需保持网络连接
-2. 需要检查连接时，单独点击“测试连接”；测试会发送“仅回复 OK”并可能产生费用
-3. 首次测试或使用新 API 地址答题时，浏览器会请求对应域名权限
-
-#### 步骤 4：多模型管理（可选）
-
-- **新增模型**：在“模型管理”点击“添加”，填完后保存
-- **切换模型**：在模型列表点击“使用”，下次对话请求采用当前模型
-- **编辑或删除模型**：在模型列表打开编辑页后操作；离开未保存的编辑页会提示确认
-- **作答提示词和对话提示词**：每个模型单独保存，可恢复默认。扩展会在每次请求中附加不可编辑的结构化答案协议；格式或题目键校验失败时不会填写。讨论中明确的答案已随原回复返回，“填入答案”只使用本地缓存，不会再次调用模型
-
-#### 大题库答题设置
-
-在弹窗“配置 → 总体设置”中设置每次请求题目数（1–100）、同时并发数（1–16）、失败重试次数（0–5）、首次响应、流空闲和最长时间。默认每次 50 题、并发 4、重试 2 次，三个超时分别为 600、300、1800 秒。任务开始后固定本次参数。
-
-生成和讨论都按题目数及并发设置分批；180 道题在默认配置下拆为 50、50、50、30。每批只调用模型一次，同时返回可见回答和结构化答案；只有网络或结构校验失败才重试当前批次。“填入答案”不发起请求。
-
-首次响应超时用于等待模型开始返回；收到原始流数据后改为空闲计时并持续续期；最长时间是不可续期的硬上限。设置也适用于模型查询和其他 AI 请求。
-原生暂存能力缺失、失败或超时会暂停后续填写，保留已填内容并提示“暂存未确认”；不会用修改答题卡颜色代替暂存。停止会取消活动请求及待执行填写；已发出的单题暂存请求可能仍会完成。作业页保持原填写行为，最终交卷始终由用户操作，插件不会自动交卷。
-
-
-
-### 三、使用 AI 答题
-
-#### 页面内对话与生成答案
-
-1. 打开超星学习通作业/考试/章节页面
-2. 等待页面题目加载完成
-3. 点击插件图标打开弹窗
-4. 点击“使用 AI 答题”打开对话窗
-5. 勾选整页或指定题目作为本轮待发送资料；输入区分别显示“本轮待发送”和“已加入对话”的题目，可再限定作答目标
-6. 当前上下文尚未讨论时，输入框留空，主按钮为“生成答案”：一次生成结构化答案，校验通过后直接填写
-7. 输入内容后，主按钮变为“发送”：只聊天，不自动填写。发送后自动取消本轮勾选，题目资料保留在对话中；后续不必重新勾选即可继续讨论。再勾选新题发送，即可补充资料。重选已加入题目不会重复保存，内容有变化时会更新并标明。讨论模式允许只发送题目、不输入文字，此时仅在本地加入资料，不调用模型；没有文字也没有待发送题目时不能发送。Enter 与点击主按钮相同，Shift+Enter 换行
-8. 答案讨论确定后点击“填入答案”，直接使用同一次回复中已经校验的本地答案；未确定或校验失败的题不会填写，也不会再次请求模型
-
-
-#### 方式二：先提取再答题
-1. 在超星页面，点击插件弹窗的"自动获取题目"按钮
-2. 插件会收集所有题目并显示预览
-3. 确认无误后打开 AI 对话窗，选择题目并发送对话或生成答案
-
-
-
-### 四、提取题目
-
-如果你只想收集题目（比如复制到其他地方），可以使用提取功能。
-
-#### 步骤：
-
-1. 打开超星页面
-2. 点击插件图标
-3. 点击"自动获取题目"按钮
-4. 插件会：
-   - 扫描页面所有题目
-   - 自动复制到剪贴板
-   - 显示预览弹窗
-   - 插件图标右上角显示题目数量徽章
-
-
-
-## 支持的页面类型
-
-目前插件完整或部分支持以下超星页面：
-
-| 页面类型 | URL 特征 | 支持状态 |
-|----------|----------|----------|
+| 页面类型 | URL 特征 | 说明 |
+|----------|----------|------|
 | 章节学习 | `/mycourse/studentstudy` | 完全支持 |
-| 作业作答（旧版） | `/work/doHomeWorkNew` | 完全支持 |
-| 作业作答（新版） | `/mooc-ans/mooc2/work/dowork` | 完全支持 |
-| 考试页面 | `/exam-ans/mooc2/exam/preview` | 完全支持 |
+| 作业作答（旧版 / 新版） | `/work/doHomeWorkNew`、`/mooc-ans/mooc2/work/dowork` | 完全支持 |
+| 考试页面 | `/exam-ans/mooc2/exam/preview` | 完全支持（支持原生暂存） |
 | 知识点 | `/knowledge/cards` | 完全支持 |
-| 任务中的随堂练习 | `/page/quiz/stu/answerQuestion2`（课程页内嵌 iframe） | 支持按页面顺序提取单选、多选和判断题的题干、选项与图片 |
+| 随堂练习 | `/page/quiz/stu/answerQuestion2` | 支持提取单选、多选、判断题 |
 
-**注意**：如果你的作业页面显示"写入 0 题"，可能是因为该页面使用了新的 DOM 结构，请将相关页面 HTML 片段提供给开发者以便适配。
+## 更新日志与反馈
 
-欢迎提交 Issue 和 PR！如果你发现新的超星页面结构不被支持，请提供相关 HTML 片段以便适配。
+- 版本记录见 [CHANGELOG.md](CHANGELOG.md)
+- 如遇到未适配的新页面或题型（例如提示写入 0 题），欢迎附带页面 HTML 片段提交 Issue 或 PR
