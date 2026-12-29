@@ -1,13 +1,58 @@
 // Provider protocol adapters.
 const AIProtocol = {
+  async authorized(address, config) {
+    const url = AIConfig.endpoint(address, true);
+    if (config && url.origin !== AIConfig.endpoint(config.baseUrl).origin) throw new Error('接口地址与密钥所属网站不符');
+    if (!await chrome.permissions.contains({ origins: [`${url.origin}/*`] })) {
+      throw new Error(`${config ? '模型 API' : '图片网站'}尚未授权：${url.origin}，请在插件弹窗授权后重试`);
+    }
+    return url;
+  },
+
+  async request(address, config, options) {
+    const url = await this.authorized(address, config);
+    options.signal.throwIfAborted();
+    return fetch(url.href, { ...options, redirect: 'error', referrerPolicy: 'no-referrer',
+      ...(config ? { headers: this.headers(config), credentials: 'omit' } : {}) });
+  },
+
+  async bytes(response, limit, truncate = false) {
+    const reader = response.body?.getReader();
+    if (!reader) return new Uint8Array();
+    const chunks = [];
+    let size = 0, done = false;
+    try {
+      while (!done) {
+        const next = await reader.read();
+        done = next.done;
+        if (done) break;
+        if (size + next.value.length > limit) {
+          if (!truncate) throw new Error('响应内容超过大小限制');
+          chunks.push(next.value.subarray(0, limit - size));
+          size = limit;
+          break;
+        }
+        chunks.push(next.value);
+        size += next.value.length;
+      }
+    } finally {
+      if (!done) await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+    return bytes;
+  },
+
   url(config, stream = false) {
     let path = config.path;
     if (config.apiType === 'gemini_generate_content') {
       path = path.replace('{model}', encodeURIComponent(config.model.replace(/^models\//, '')))
         .replace('{method}', stream ? 'streamGenerateContent' : 'generateContent');
     }
+    AIConfig.endpoint(config.baseUrl);
     const url = new URL(`${config.baseUrl.replace(/\/+$/, '')}${path}`);
-    if (!['https:', 'http:'].includes(url.protocol)) throw new Error('AI API 地址必须使用 HTTP 或 HTTPS');
     if (stream && config.apiType === 'gemini_generate_content') url.searchParams.set('alt', 'sse');
     return url.toString();
   },

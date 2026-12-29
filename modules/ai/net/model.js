@@ -5,14 +5,14 @@ const AIModelQuery = {
 
   modelsUrl(config) {
     const prefix = config.path.match(/^(.*)\/(?:chat\/completions|responses|messages|models\/[^/]+:(?:\{method\}|generateContent|streamGenerateContent))\/?$/)?.[1] || '';
-    const url = new URL(`${config.baseUrl}${prefix}/models`);
-    if (!['https:', 'http:'].includes(url.protocol)) throw new Error('AI API 地址必须使用 HTTP 或 HTTPS');
-    return url;
+    AIConfig.endpoint(config.baseUrl);
+    return new URL(`${config.baseUrl}${prefix}/models`);
   },
 
   connection(config) {
     const key = JSON.stringify([this.modelsUrl(config).toString(), config.apiType, config.apiKey, config.workspaceId, config.apiVersion]);
     if (!this.connections.has(key)) this.connections.set(key, { cache: new Map(), specs: new Map(), pending: new Map(), revision: 0 });
+    if (this.connections.size > 16) this.connections.delete(this.connections.keys().next().value);
     return this.connections.get(key);
   },
 
@@ -63,15 +63,14 @@ const AIModelQuery = {
 
   async fetchJson(config, url, signal) {
     signal.throwIfAborted();
-    if (!await chrome.permissions.contains({ origins: [`${url.origin}/*`] })) {
-      throw new Error('尚未授权模型 API 域名，请在插件弹窗授权');
+    const response = await AIProtocol.request(url, config, { signal });
+    signal.throwIfAborted();
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error(`模型查询失败（HTTP ${response.status}）`);
     }
-    signal.throwIfAborted();
-    const response = await fetch(url.toString(), { headers: AIProtocol.headers(config), signal });
-    signal.throwIfAborted();
-    if (!response.ok) throw new Error(`模型查询失败（HTTP ${response.status}）`);
     let result;
-    try { result = await response.json(); }
+    try { result = JSON.parse(new TextDecoder().decode(await AIProtocol.bytes(response, 4 * 1024 * 1024))); }
     catch (error) { signal.throwIfAborted(); throw new Error('模型查询返回的内容不是合法 JSON'); }
     signal.throwIfAborted();
     // Do not expose remote error bodies, which may echo request credentials.
@@ -94,9 +93,12 @@ const AIModelQuery = {
       while (true) {
         const result = await this.fetchJson(config, url, querySignal);
         const gemini = config.apiType === 'gemini_generate_content';
+        if (!result || typeof result !== 'object' || Array.isArray(result)) throw new Error('模型查询响应格式不正确');
         const items = gemini ? result.models : result.data;
         if (!Array.isArray(items) && !(gemini && items === undefined)) throw new Error('模型查询返回的列表格式不正确');
         for (const item of items || []) {
+          if (!item || typeof item !== 'object') throw new Error('模型列表条目格式不正确');
+          if (models.size >= 10000) throw new Error('模型列表过长');
           if (gemini && Array.isArray(item.supportedGenerationMethods) && !item.supportedGenerationMethods.includes('generateContent')) continue;
           const rawId = gemini ? item.name : item.id;
           if (typeof rawId !== 'string' || !rawId.trim()) continue;
@@ -110,11 +112,16 @@ const AIModelQuery = {
           const previous = models.get(id);
           models.set(id, previous ? { ...model, ...previous, ...(limit ? { maxOutputTokens: limit } : {}) } : model);
         }
+        if ((gemini && result.nextPageToken != null && typeof result.nextPageToken !== 'string') ||
+            (config.apiType === 'anthropic_messages' && result.has_more !== undefined && typeof result.has_more !== 'boolean')) {
+          throw new Error('模型查询分页格式不正确');
+        }
         const cursor = gemini ? result.nextPageToken : config.apiType === 'anthropic_messages' && result.has_more ? result.last_id : '';
         if (!cursor) {
           if (config.apiType === 'anthropic_messages' && result.has_more) throw new Error('模型查询分页缺少游标');
           break;
         }
+        if (typeof cursor !== 'string' || cursors.size >= 100) throw new Error('模型查询分页异常');
         if (cursors.has(cursor)) throw new Error('模型查询分页游标重复');
         cursors.add(cursor);
         url.searchParams.set(gemini ? 'pageToken' : 'after_id', cursor);

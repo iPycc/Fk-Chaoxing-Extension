@@ -3,6 +3,7 @@ const AIImages = {
   async prepareMessages(config, messages, signal) {
     signal.throwIfAborted();
     const images = new Map();
+    let imageBytes = 0;
     try {
       const prepared = [];
       for (const message of messages) {
@@ -13,12 +14,18 @@ const AIImages = {
         const content = [];
         for (const part of message.content) {
           const url = part.type === 'image_url' ? part.image_url.url : '';
+          if (url) {
+            imageBytes += url.length;
+            if (imageBytes > 32 * 1024 * 1024) throw new Error('单次请求图片过多，请减少每批题目数');
+          }
           if (!/^https?:\/\//i.test(url)) {
             content.push(part);
             continue;
           }
           signal.throwIfAborted();
           if (!images.has(url)) images.set(url, await this.read(url, signal));
+          imageBytes += images.get(url).length;
+          if (imageBytes > 32 * 1024 * 1024) throw new Error('单次请求图片过多，请减少每批题目数');
           content.push({ ...part, image_url: { ...part.image_url, url: images.get(url) } });
         }
         prepared.push({ ...message, content });
@@ -39,16 +46,10 @@ const AIImages = {
   },
 
   async read(source, signal) {
-    let origin;
-    try { origin = new URL(source).origin; }
-    catch (_) { throw new Error('图片网站地址无效，请重新读取题目'); }
-    if (!await chrome.permissions.contains({ origins: [`${origin}/*`] })) {
-      signal.throwIfAborted();
-      throw new Error(`图片网站尚未授权：${origin}。请在插件弹窗的“总体设置 → 图片访问权限”中填写该地址并授权后重试`);
-    }
+    const { origin } = AIConfig.endpoint(source, true);
     signal.throwIfAborted();
     try {
-      const response = await fetch(source, { credentials: 'include', cache: 'no-store', signal });
+      const response = await AIProtocol.request(source, null, { credentials: 'include', cache: 'no-store', signal });
       signal.throwIfAborted();
       if (!response.ok) {
         await response.body?.cancel();
@@ -56,7 +57,7 @@ const AIImages = {
           retryable: response.status === 408 || response.status === 429 || response.status >= 500
         });
       }
-      const bytes = new Uint8Array(await response.arrayBuffer());
+      const bytes = await AIProtocol.bytes(response, 8 * 1024 * 1024);
       signal.throwIfAborted();
       if (!bytes.length) throw new Error(`图片读取失败（${origin}）：图片内容为空`);
       // Some Chaoxing formula images are PNG files served as Content-Type: invalid.
