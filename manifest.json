@@ -47,6 +47,7 @@
         "modules/question/service/report.js",
         "modules/question/service/collect.js",
         "modules/PasteEnabler.js",
+        "modules/FontReader.js",
         "modules/CopyEnabler.js",
         "modules/UEditorUnlock.js",
         "modules/ai/config/profile.js",
