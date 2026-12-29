@@ -1,7 +1,7 @@
 const AIFillChoice = {
   expected(question, answer) {
     const values = question.type === 'multiple_choice' ? answer.answers : [answer.answer];
-    return [...new Set((values || []).map(value => String(value || '').trim().toUpperCase()).filter(Boolean))].sort();
+    return Array.isArray(values) ? [...values].sort() : [];
   },
   actual(question) { return AIAnswerCore.selectedChoiceLetters(question); }
 };

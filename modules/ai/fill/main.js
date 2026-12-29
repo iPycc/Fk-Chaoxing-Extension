@@ -19,62 +19,17 @@ const AIAnswerCore = {
     return Boolean(container) && container.ownerDocument.getElementById('answerMode')?.value === '1';
   },
 
-  async saveExamAnswer(question, { signal, timeoutSeconds } = {}) {
+  async saveExamAnswer(question, { signal, timeoutSeconds } = {}, onDispatch) {
     signal?.throwIfAborted();
     const container = this.examRoot(question) || question?.container;
     if (!container?.isConnected) throw new Error('题目已变化，请刷新题目列表');
-    const id = `${Date.now()}-${Math.random()}`;
-    const fields = Array.from(container.querySelectorAll('input, textarea')).filter(field =>
-      /^answers?\d+$/.test(field.name) || /^answerEditor\d+$/.test(field.name)
-    ).map(field => ({ id: field.id, name: field.name, value: field.value }));
-    const frames = Array.from(container.querySelectorAll('iframe')).map(frame => ({ id: frame.id, html: frame.contentDocument?.body?.innerHTML }));
-    if (!fields.length) throw new Error('未找到原生答案字段');
     timeoutSeconds ??= (await AIConfig.loadBatchSettings()).timeoutSeconds;
     signal?.throwIfAborted();
-    const timeoutMs = AIConfig.normalizeTimeoutSeconds(timeoutSeconds) * 1000;
-    return new Promise((resolve, reject) => {
-      let timer;
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', cancel);
-        container.removeEventListener('CX_EXAM_TEMP_SAVE_RESULT', receive);
-        delete container.dataset.cxExamSaveRequest;
-        delete container.dataset.cxExamSaveAccepted;
-        delete container.dataset.cxExamSaveResult;
-      };
-      const cancel = () => {
-        cleanup();
-        container.dispatchEvent(new Event('CX_EXAM_TEMP_SAVE_CANCEL', { bubbles: true }));
-        delete container.dataset.cxExamSaveResult;
-        reject(signal.reason);
-      };
-      const receive = () => {
-        let result;
-        try { result = JSON.parse(container.dataset.cxExamSaveResult); } catch (_) { return; }
-        if (result.id !== id) return;
-        cleanup();
-        if (signal?.aborted) reject(signal.reason);
-        else if (!result.ok) reject(new Error(result.error));
-        else resolve(true);
-      };
-      container.addEventListener('CX_EXAM_TEMP_SAVE_RESULT', receive);
-      signal?.addEventListener('abort', cancel, { once: true });
-      timer = setTimeout(() => {
-        cleanup();
-        container.dispatchEvent(new Event('CX_EXAM_TEMP_SAVE_CANCEL', { bubbles: true }));
-        delete container.dataset.cxExamSaveResult;
-        reject(new Error('等待单题暂存超时'));
-      }, timeoutMs);
-      container.dataset.cxExamSaveRequest = JSON.stringify({ id, timeoutMs, fields, frames });
-      container.dispatchEvent(new Event('CX_EXAM_TEMP_SAVE', { bubbles: true }));
-      if (container.dataset.cxExamSaveAccepted !== id && container.dataset.cxExamSaveRequest) {
-        cleanup(); reject(new Error('页面暂存桥接未准备好，请刷新页面后重试'));
-      }
-    });
+    return AIFillExam.save(container, signal, AIConfig.normalizeTimeoutSeconds(timeoutSeconds) * 1000, onDispatch);
   },
 
   async processAllQuestions(requestConfig) {
-    if (this.isProcessing) {
+    if (this.isProcessing || FK.ai.chat.main?.pending) {
       throw new Error('正在处理中，请稍候...');
     }
 
@@ -83,7 +38,6 @@ const AIAnswerCore = {
       AINotify.clear();
       AINotify.show();
       AINotify.info('开始扫描题目与可写入编辑器...');
-      GlobalLogger.info('AI 开始分析题目...');
 
       const collection = await QuestionCollector.collectLive();
       if (collection.status !== 'stable') throw new Error(QuestionReport.message(collection.diagnostics));
@@ -111,20 +65,22 @@ const AIAnswerCore = {
       let displayQueue = Promise.resolve();
       let writingError;
 
+      const controller = new AbortController();
       const worker = async () => {
-        while (nextBatch < batches.length && !writingError) {
+        while (nextBatch < batches.length && !writingError && !controller.signal.aborted) {
           const batch = batches[nextBatch++];
           const start = batch[0].index;
           const end = batch[batch.length - 1].index;
           try {
-            const answers = await this.answerBatch(batch, config, settings.maxRetries);
+            const answers = await this.answerBatch(batch, config, settings.maxRetries, controller.signal);
             const display = displayQueue.then(async () => {
+              controller.signal.throwIfAborted();
               if (writingError) throw writingError;
               this.displayAnswers(batch, answers);
               result.answeredCount += batch.length;
               if (autoApplyEnabled) {
                 let applied;
-                try { applied = await this.applyAnswers(batch, answers, { timeoutSeconds: settings.idleTimeoutSeconds }); }
+                try { applied = await this.applyAnswers(batch, answers, { signal: controller.signal, timeoutSeconds: settings.idleTimeoutSeconds }); }
                 catch (error) {
                   if (error.examSaveError) {
                     writingError = error;
@@ -138,8 +94,7 @@ const AIAnswerCore = {
                 result.skippedCount += applied.skippedCount;
                 result.savedCount += applied.savedCount || 0;
               }
-              AINotify.success(`第 ${start}–${end} 题完成（${result.answeredCount}/${questions.length}）`);
-              GlobalLogger.info(`第 ${start}–${end} 题完成（${result.answeredCount}/${questions.length}）`);
+              AINotify.info(`第 ${start}–${end} 题已生成（${result.answeredCount}/${questions.length}）`);
             });
             displayQueue = display.catch(() => {});
             await display;
@@ -147,22 +102,19 @@ const AIAnswerCore = {
             result.failures.push({ start, end, message: err.message });
             const message = `第 ${start}–${end} 题失败：${err.message}`;
             AINotify.error(this.escapeHtml(message));
-            GlobalLogger.error(message);
           }
         }
       };
-      await AIAnswerRunner.pool(Math.min(settings.concurrency, batches.length), worker);
+      await AIAnswerRunner.pool(Math.min(settings.concurrency, batches.length), worker, controller);
 
-      if (result.failures.length) {
-        const summary = `部分完成：成功 ${result.answeredCount}/${questions.length} 题，失败 ${result.failures.length} 片${autoApplyEnabled ? `，写入 ${result.appliedCount} 题` : ''}`;
+      if (result.failures.length || result.skippedCount) {
+        const summary = `部分完成：已生成 ${result.answeredCount}/${questions.length} 题，失败 ${result.failures.length} 批${autoApplyEnabled ? `，写入 ${result.appliedCount} 题` : ''}`;
         AINotify.warning(summary);
-        GlobalLogger.warning(summary);
       } else {
         const summary = autoApplyEnabled
           ? `完成：识别 ${questions.length} 题，写入 ${result.appliedCount} 题`
           : `完成：识别 ${questions.length} 题，仅展示答案`;
         AINotify.success(summary);
-        GlobalLogger.success(summary);
       }
       if (autoApplyEnabled && result.skippedCount > 0) {
         AINotify.warning(`有 ${result.skippedCount} 题未写入，请查看逐题日志中的具体原因`);
@@ -173,18 +125,17 @@ const AIAnswerCore = {
     } catch (err) {
       console.error('[AI] 处理失败:', err);
       AINotify.error(`处理失败: ${err.message}`);
-      GlobalLogger.error('AI 处理失败', err.message);
       throw err;
     } finally {
       this.isProcessing = false;
     }
   },
 
-  async answerBatch(questions, config, maxRetries) {
+  async answerBatch(questions, config, maxRetries, signal) {
     return AIAnswerRunner.retry(async () => {
         const text = await AIApi.getAnswers(questions, config);
         return AIApi.parseAnswers(text, questions);
-      }, maxRetries, null, (err, attempt) => {
+      }, maxRetries, signal, (err, attempt) => {
         const start = questions[0].index;
         const end = questions[questions.length - 1].index;
         AINotify.warning(`第 ${start}–${end} 题请求失败，准备第 ${attempt} 次重试：${this.escapeHtml(err.message)}`);
@@ -213,7 +164,8 @@ const AIAnswerCore = {
     const dropdown = DropdownQuestions.extract(container);
     const options = dropdown?.options || this.extractOptions(container);
     const type = this.detectQuestionType(container, fillTargets, shortAnswerTargets, options);
-    const title = this.extractQuestionTitle(container);
+    const details = QuestionContainers.describe(container);
+    const title = details.title;
 
     if (!title) {
       return null;
@@ -235,7 +187,7 @@ const AIAnswerCore = {
       exam: this.isExamQuestion({ container }),
       title,
       sectionHeader,
-      ...QuestionContainers.describe(container),
+      ...details,
       type,
       blankCount: fillTargets.length,
       options,
@@ -244,6 +196,8 @@ const AIAnswerCore = {
       programTarget,
       answerDraft,
       existingAnswer,
+      editorHtml: [...fillTargets, ...shortAnswerTargets].map(target =>
+        target.iframe?.contentDocument?.body?.innerHTML ?? target.inputDiv?.innerHTML ?? null),
       codeStatus: type === 'programming' ? (readContent !== null ? 'read' : 'unavailable') : undefined,
       choiceTargets,
       ...(dropdown || {}),
@@ -350,11 +304,11 @@ const AIAnswerCore = {
     let body;
     try { body = target.iframe?.contentDocument?.body; } catch (_) { body = null; }
     if (body) return this.readCodeText(body);
-    return target.textarea?.value || target.inputDiv?.textContent || '';
+    return target.textarea?.value ?? target.inputDiv?.textContent ?? '';
   },
 
   writeProgramContent(target, value) {
-    if (typeof value !== 'string' || !value.trim()) return false;
+    if (typeof value !== 'string') return false;
     if (target.kind === 'code') {
       const element = target.element;
       element.dataset.cxCodeWrite = value;
@@ -375,7 +329,7 @@ const AIAnswerCore = {
     const html = `<pre style="white-space:pre-wrap">${this.escapeHtml(value)}</pre>`;
     const ue = this.getUeEditorInstance(target.textarea?.id);
     if (ue?.setContent) ue.setContent(html, false);
-    if (target.iframe?.contentDocument?.body) target.iframe.contentDocument.body.innerHTML = html;
+    else if (target.iframe?.contentDocument?.body) target.iframe.contentDocument.body.innerHTML = html;
     if (target.textarea) {
       target.textarea.value = html;
       this.dispatchChoiceEvents(target.textarea);
@@ -457,20 +411,19 @@ const AIAnswerCore = {
 
   extractChoiceTargets(container) {
     const items = QuestionContainers.optionNodes(container);
+    const answerFields = Array.from(container.querySelectorAll('input, textarea')).filter(field =>
+      !['radio', 'checkbox'].includes(field.type) && !/^answertype/i.test(field.name || field.id || ''));
     return items.map((item, index) => {
-      const fallbackLetter = String.fromCharCode(65 + index);
-      const marker = item.querySelector('.num_option, .num_option_dx, span[data]');
-      const markerText = this.normalizeText(marker?.textContent || '');
+      const marker = item.querySelector('.num_option, .num_option_dx, :scope > span[data]');
       // 优先使用 data 属性作为实际值，显示文本作为字母标识
       const dataValue = marker?.getAttribute('data');
-      const letter = (markerText.match(/[A-Z]/i)?.[0] || fallbackLetter).toUpperCase();
+      const letter = QuestionContainers.optionLetter(item, index);
       const input = item.querySelector('input[type="radio"], input[type="checkbox"]');
       const clickable = item.querySelector('label, a, .num_option, .answer_p') || item;
       const qid = item.getAttribute('qid') || marker?.getAttribute('qid') || container.getAttribute('data')
         || container.id?.match(/(\d+)$/)?.[1] || '';
       const answerNames = qid ? new Set([`answer${qid}`, `answers${qid}`]) : null;
-      const answerFields = Array.from(container.querySelectorAll('input, textarea')).filter(field =>
-        !['radio', 'checkbox'].includes(field.type) && !/^answertype/i.test(field.name || field.id || ''));
+
       const answerInput = answerNames
         ? answerFields.find(field => answerNames.has(field.name) || answerNames.has(field.id)) || null
         : answerFields.filter(field => /^answers?\d*$/i.test(field.name || field.id || '')).length === 1
@@ -495,6 +448,7 @@ const AIAnswerCore = {
     let savedCount = 0;
 
     for (let index = 0; index < questions.length; index += 1) {
+      options.signal?.throwIfAborted();
       const question = questions[index];
       const answer = answers[index];
       try {
@@ -533,43 +487,43 @@ const AIAnswerCore = {
       return { ...AIFillVerify.result(false, 'incomplete', expected, question.existingAnswer),
         message: '第 ' + missing.join('、') + ' 空缺少答案，已跳过整题，请手动填写本题。' };
     }
-    if (!exam) {
-      const previous = AIFillVerify.current(question);
-      try {
-        const written = await this.writeAnswerToQuestion(question, answer);
-        const actual = written ? AIFillVerify.current(question) : null;
-        if (written && reminder) {
-          return { ...AIFillVerify.result(false, 'partial', expected, actual), message: '已部分填写。' + reminder };
-        }
-        if (written) return AIFillVerify.result(true, 'written', expected, actual);
-        return AIFillVerify.result(false, 'unsupported', expected, actual,
-          await AIFillVerify.restore(question, previous));
-      } catch (error) {
-        const rolledBack = await AIFillVerify.restore(question, previous);
-        const status = /已变化|失效|拒绝覆盖/.test(error.message) ? 'stale' : 'verification_failed';
-        return { ...AIFillVerify.result(false, status, expected, AIFillVerify.current(question), rolledBack),
-          message: error.message };
-      }
-    }
-    let written = false;
-    const apply = this.examSaveQueue.then(async () => {
+    const apply = async () => {
       options.signal?.throwIfAborted();
-      const applied = await this.writeAnswerToQuestion(question, answer);
-      if (!applied) throw new Error('未找到可写入的答案控件');
-      written = true;
-      await this.saveExamAnswer(question, options);
-      return AIFillVerify.result(true, 'saved', expected, AIFillVerify.current(question));
-    });
-    this.examSaveQueue = apply.catch(() => {});
-    try { return await apply; }
-    catch (error) {
-      throw Object.assign(new Error(`题目 ${question.index || ''} ${written ? '已填写但暂存未确认' : '填写前检查失败'}：${error.message}`), {
-        examSaveError: true, name: error.name
-      });
-    }
+      let snapshot, saving = false;
+      const beforeWrite = () => {
+        options.signal?.throwIfAborted();
+        snapshot = AIFillVerify.capture(question);
+      };
+      try {
+        const written = await this.writeAnswerToQuestion(question, answer, beforeWrite, options.signal);
+        options.signal?.throwIfAborted();
+        if (!written) throw new Error('未找到可写入的答案控件');
+        const actual = AIFillVerify.current(question);
+        if (actual == null) throw new Error('无法读取填写结果');
+        if (reminder) return { ...AIFillVerify.result(false, 'partial', expected, actual), message: '已部分填写。' + reminder };
+        if (exam) {
+          await this.saveExamAnswer(question, options, () => { saving = true; });
+          return AIFillVerify.result(true, 'saved', expected, actual);
+        }
+        return AIFillVerify.result(true, 'written', expected, actual);
+      } catch (error) {
+        // A dispatched save may still complete even if its reply was lost.
+        if (error.sent === false) saving = false;
+        const restored = !saving && snapshot ? AIFillVerify.restore(snapshot) : false;
+        const state = saving ? '已填写但暂存未确认' : !snapshot ? '填写前检查失败'
+          : restored ? '写入失败，已恢复原答案' : '写入失败，未能完全恢复原答案，请检查';
+        const message = `题目 ${question.index || ''} ${state}：${error.message}`;
+        if (exam) throw Object.assign(new Error(message), { examSaveError: true, name: error.name });
+        return { ...AIFillVerify.result(false, snapshot ? 'verification_failed' : 'stale', expected, null, restored), message };
+      }
+    };
+    if (!exam) return apply();
+    const queued = this.examSaveQueue.then(apply);
+    this.examSaveQueue = queued.catch(() => {});
+    return queued;
   },
 
-  async writeAnswerToQuestion(question, answer) {
+  async writeAnswerToQuestion(question, answer, beforeWrite, signal) {
     if (!question || !answer) {
       return false;
     }
@@ -577,9 +531,8 @@ const AIAnswerCore = {
     if (!question.container?.isConnected) throw new Error('题目已变化，请刷新题目列表');
     if (question.docRef) {
       const current = this.parseQuestionContainer(question.container, question.docRef, question.sectionHeader);
-      if (!current || current.id !== question.id || current.title !== question.title || !QuestionContainers.sameContext(current, question) ||
-          current.type !== question.type || JSON.stringify(current.options) !== JSON.stringify(question.options) ||
-          JSON.stringify(current.existingAnswer) !== JSON.stringify(question.existingAnswer)) {
+      if (!current || current.id !== question.id ||
+          !QuestionSnapshot.same({ ...current, questionKey: question.questionKey }, question)) {
         throw new Error('题目内容已变化，请刷新题目列表');
       }
     }
@@ -592,6 +545,8 @@ const AIAnswerCore = {
       if (!question.programTarget || current !== question.answerDraft) {
         throw new Error('答题区代码已变化或无法读取，已拒绝覆盖');
       }
+      if (question.programTarget.kind === 'pre' || typeof answer.answer !== 'string' || !answer.answer.trim()) return false;
+      beforeWrite();
       const written = this.writeProgramContent(question.programTarget, answer.answer);
       if (written && this.readProgramContent(question.programTarget) !== answer.answer) {
         throw new Error('程序题写入内容校验失败');
@@ -602,37 +557,34 @@ const AIAnswerCore = {
     switch (question.type) {
       case 'sorting':
       case 'matching':
-        return this.applyDropdownAnswer(question, answer);
+        return this.applyDropdownAnswer(question, answer, beforeWrite);
       case 'fill_blank':
-        return this.applyFillBlankAnswer(question, answer);
+        return this.applyFillBlankAnswer(question, answer, beforeWrite);
       case 'short_answer':
-        return this.applyShortAnswer(question, answer);
+        return this.applyShortAnswer(question, answer, beforeWrite);
       case 'single_choice':
       case 'multiple_choice':
-        return this.applyChoiceAnswer(question, answer);
+        return this.applyChoiceAnswer(question, answer, beforeWrite, signal);
       default:
         return false;
     }
   },
 
-  async applyDropdownAnswer(question, answer) {
+  async applyDropdownAnswer(question, answer, beforeWrite = () => {}) {
     const error = DropdownQuestions.validateAnswer(question, answer);
     if (error) throw new Error(error);
     const container = question.container;
     const owner = container?.closest('.singleQuesId') || container;
     // TiMu[data="11"] identifies a matching question's TYPE, not its ID.
-    const qid = owner?.id?.match(/(\d+)$/)?.[1] ||
+    const qid = (/^\d+$/.test(question.subquestionId) && question.subquestionId) ||
+      owner?.id?.match(/(\d+)$/)?.[1] ||
       (owner?.classList.contains('singleQuesId') ? owner.getAttribute('data') : null) ||
       container?.getAttribute('qid');
     if (!container?.isConnected || !qid) throw new Error('题目控件已失效，请重新提取题目');
     // Nested reading sub-questions own their answer field even when the outer
     // exam container's numeric id has no matching input.
-    const hidden = Array.from(owner.querySelectorAll('input[type="hidden"]'))
-      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`)
-      || (question.subquestionId
-        ? Array.from(container.querySelectorAll('input[type="hidden"]'))
-          .find(input => input.id === `answer${question.subquestionId}` || input.name === `answer${question.subquestionId}`)
-        : null);
+    const hidden = Array.from((question.subquestionId ? container : owner).querySelectorAll('input[type="hidden"]'))
+      .find(input => input.id === `answer${qid}` || input.name === `answer${qid}`);
     if (!hidden) throw new Error('未找到题目的隐藏答案字段');
 
     const targets = DropdownQuestions.getTargets(container, question.type);
@@ -644,7 +596,7 @@ const AIAnswerCore = {
       throw new Error('连线题显示编号与答题控件无法对应');
     }
     if (!sorting && targets.every(target => target.select)) {
-      return this.applyNativeMatchingAnswer(question, answer, targets, hidden, qid);
+      return this.applyNativeMatchingAnswer(question, answer, targets, hidden, qid, beforeWrite);
     }
 
     // Resolve every choice before clicking anything, including shuffled internal IDs.
@@ -670,6 +622,7 @@ const AIAnswerCore = {
       throw new Error('连线控件内部编号重复');
     }
 
+    beforeWrite();
     for (const choice of choices) {
       if (!choice.item.isConnected) throw new Error('填写时控件已失效，请重新提取题目');
       if (this.isExamQuestion(question)) {
@@ -703,7 +656,7 @@ const AIAnswerCore = {
     return true;
   },
 
-  applyNativeMatchingAnswer(question, answer, targets, hidden, qid) {
+  applyNativeMatchingAnswer(question, answer, targets, hidden, qid, beforeWrite) {
     // Legacy chapter homework uses native selects decorated with Chosen.
     // Its submit serializer reads select's value attribute and lineOption's index.
     const choices = targets.map(target => {
@@ -717,6 +670,7 @@ const AIAnswerCore = {
       return { ...target, option, chosen, label };
     });
     if (new Set(choices.map(choice => choice.name)).size !== choices.length) throw new Error('连线控件内部编号重复');
+    beforeWrite();
     for (const choice of choices) {
       if (choice.chosen) {
         // Use Chosen's original handler to keep the native select and visible UI in sync.
@@ -737,41 +691,50 @@ const AIAnswerCore = {
       .sort((a, b) => Number(a.name) - Number(b.name)));
     const typeInput = (question.container.closest('.singleQuesId') || question.container).querySelector(`#answertype${qid}`);
     if (typeInput) typeInput.value = '11';
+    const expected = hidden.value;
     this.dispatchChoiceEvents(hidden);
+    if (hidden.value !== expected || (typeInput && typeInput.value !== '11') ||
+        choices.some(choice => choice.select.value !== choice.option.value ||
+          choice.select.getAttribute('value') !== choice.option.value ||
+          (choice.chosen && DropdownQuestions.text(choice.chosen.querySelector('.chosen-single span')?.textContent) !== choice.label))) {
+      throw new Error('连线题显示内容或原生答案字段与填写结果不符');
+    }
     return true;
   },
 
-  async applyFillBlankAnswer(question, answer) {
-    const values = Array.isArray(answer.answers)
-      ? answer.answers.slice(0, question.fillTargets.length).map(value => String(value ?? '').trim()) : [];
-    if (!question.fillTargets.length || !values.some(Boolean)) return false;
+  async applyFillBlankAnswer(question, answer, beforeWrite = () => {}) {
+    const values = answer.answers;
+    if (!Array.isArray(values) || values.length > question.fillTargets.length ||
+        !values.every(value => typeof value === 'string') || !values.some(value => value.trim())) return false;
+    beforeWrite();
 
     // Write whatever the model answered; leave the remaining blanks untouched.
     const written = question.fillTargets.map((target, index) => {
       const value = values[index];
-      if (!value) return true;
+      if (!value?.trim()) return true;
       return this.writeEditorContent(target, value);
     });
     if (written.some(result => !result)) throw new Error('部分填空未能写入，已拒绝标记整题成功');
     if (question.fillTargets.some((target, index) =>
-      values[index] && !AIFillEditor.matches(target, values[index]))) {
+      values[index]?.trim() && !AIFillEditor.matches(target, values[index]))) {
       throw new Error('部分填空写入内容校验失败');
     }
     return true;
   },
 
-  async applyShortAnswer(question, answer) {
+  async applyShortAnswer(question, answer, beforeWrite = () => {}) {
     const target = question.shortAnswerTargets[0];
-    if (!target || !answer.answer) {
+    if (!target || typeof answer.answer !== 'string' || !answer.answer.trim()) {
       return false;
     }
 
+    beforeWrite();
     const written = this.writeEditorContent(target, answer.answer);
     if (written && !AIFillEditor.matches(target, answer.answer)) throw new Error('简答题写入内容校验失败');
     return written;
   },
 
-  async applyChoiceAnswer(question, answer) {
+  async applyChoiceAnswer(question, answer, beforeWrite = () => {}, signal) {
     if (!question.choiceTargets.length) {
       return false;
     }
@@ -780,33 +743,30 @@ const AIAnswerCore = {
       ? (Array.isArray(answer.answers) ? answer.answers : [])
       : [answer.answer].filter(Boolean);
 
-    const normalizedLetters = [...new Set(
-      letters
-        .map(letter => String(letter || '').trim().toUpperCase())
-        .filter(Boolean)
-    )];
+    if (!letters.length || !letters.every(value => typeof value === 'string' && /^[A-Z]$/.test(value)) ||
+        new Set(letters).size !== letters.length) return false;
+    const selectedLetters = letters;
 
-    if (normalizedLetters.length === 0) {
-      return false;
+    if (selectedLetters.some(letter => question.choiceTargets.filter(target => target.letter === letter).length !== 1)) {
+      throw new Error('无法唯一确定答案选项');
     }
-
-    const selectedLetters = question.type === 'single_choice'
-      ? [normalizedLetters[0]]
-      : normalizedLetters;
-
-    if (selectedLetters.some(letter => !question.choiceTargets.some(target => target.letter === letter))) throw new Error('答案包含无法识别的选项');
+    if (question.choiceTargets.some(target => target.input?.disabled)) throw new Error('选项不可写入');
+    if (this.isExamQuestion(question) && !this.choiceAnswerInput(question)) throw new Error('未找到原生选择题答案字段');
+    beforeWrite();
     if (!this.isExamQuestion(question)) {
       const selectedSet = new Set(selectedLetters);
       for (const target of question.choiceTargets) {
+        signal?.throwIfAborted();
         if (this.isChoiceSelected(target) === selectedSet.has(target.letter)) continue;
         const clickTarget = target.clickable || target.item;
         if (clickTarget && typeof clickTarget.click === 'function') clickTarget.click();
       }
-      if (await this.waitForChoiceState(question, selectedLetters, 2)) return true;
+      if (await this.waitForChoiceState(question, selectedLetters, 2, signal)) return true;
     }
 
+    signal?.throwIfAborted();
     this.syncChoiceTargets(question, selectedLetters);
-    if (!await this.waitForChoiceState(question, selectedLetters, 5)) {
+    if (!await this.waitForChoiceState(question, selectedLetters, 5, signal)) {
       const actual = this.selectedChoiceLetters(question);
       throw new Error(`选项写入未确认：期望 ${selectedLetters.join('')}，实际 ${actual.join('') || '空'}`);
     }
@@ -859,8 +819,9 @@ const AIAnswerCore = {
     return !answerInput || String(answerInput.value || '') === this.choiceAnswerValue(question, selectedLetters);
   },
 
-  async waitForChoiceState(question, selectedLetters, attempts) {
+  async waitForChoiceState(question, selectedLetters, attempts, signal) {
     for (let attempt = 0; attempt <= attempts; attempt += 1) {
+      signal?.throwIfAborted();
       if (this.choiceStateMatches(question, selectedLetters)) return true;
       if (attempt < attempts) await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)));
     }
@@ -953,7 +914,7 @@ const AIAnswerCore = {
       }
     }
 
-    if (target.iframe?.contentDocument?.body) {
+    if (!updated && target.iframe?.contentDocument?.body) {
       target.iframe.contentDocument.body.innerHTML = html;
       updated = true;
     }
@@ -965,13 +926,12 @@ const AIAnswerCore = {
 
     if (target.textarea) {
       target.textarea.value = html;
-      target.textarea.textContent = html;
       target.textarea.dispatchEvent(new Event('input', { bubbles: true }));
       target.textarea.dispatchEvent(new Event('change', { bubbles: true }));
       updated = true;
     }
 
-    if (target.root) {
+    if (!target.textarea && target.root) {
       target.root.dispatchEvent(new Event('input', { bubbles: true }));
       target.root.dispatchEvent(new Event('change', { bubbles: true }));
     }
@@ -994,8 +954,7 @@ const AIAnswerCore = {
   buildEditorHtml(value) {
     const lines = String(value || '')
       .split(/\r?\n/)
-      .map(line => this.escapeHtml(line.trim()))
-      .filter(line => line.length > 0);
+      .map(line => this.escapeHtml(line));
 
     if (lines.length === 0) {
       return '<p><br/></p>';
@@ -1039,7 +998,6 @@ const AIAnswerCore = {
 
     AINotify.show();
     AINotify.success(`测试插入完成，共写入 ${insertedCount} 个填空 UE 编辑器`);
-    GlobalLogger.success(`测试插入完成，共写入 ${insertedCount} 个填空编辑器`);
     return insertedCount;
   },
 

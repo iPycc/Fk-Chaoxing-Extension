@@ -2,7 +2,10 @@
 const AINotify = {
   init() {},
   updateModelSelect() {},
-  show() { if (AIChat.root) AIChat.root.host.hidden = false; else AIChat.open(); },
+  show() {
+    if (AIChat.root) AIChat.root.host.hidden = false;
+    else AIChat.open().catch(error => GlobalLogger.error('打开对话失败', error.message));
+  },
   clear() {},
   log(message, type = 'info') {
     const plain = String(message).replace(/<br\s*\/?\s*>/gi, '\n').replace(/<[^>]+>/g, '');
