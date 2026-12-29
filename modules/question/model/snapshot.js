@@ -1,6 +1,11 @@
 const QuestionSnapshot = {
-  version: 1,
+  version: 2,
+  revision: 0,
+  fields: ['type', 'title', 'options', 'blankCount', 'parentTitle', 'parentId', 'subquestionId',
+    'subquestionNumber', 'images', 'parentImages', 'examContainerId', 'matchingGroups', 'sortingLabels',
+    'answerDraft', 'codeStatus', 'existingAnswer', 'editorHtml'],
   transient: new Set(['container', 'docRef', 'examContainer', 'fillTargets', 'shortAnswerTargets', 'programTarget', 'choiceTargets']),
+  content(question) { return this.fields.map(key => question[key] ?? null); },
   question(question, context = {}) {
     const plain = {};
     for (const [key, value] of Object.entries(question || {})) {
@@ -14,16 +19,17 @@ const QuestionSnapshot = {
   create(questions, meta = {}) {
     const createdAt = Date.now();
     const items = questions.map((question, index) => ({ ...this.question(question, { ...meta, ordinal: index }), index: index + 1 }));
-    const digest = QuestionKey.hash(JSON.stringify(items.map(item => [item.questionKey, item.type, item.title,
-      item.options, item.blankCount, item.existingAnswer])));
-    return Object.freeze({ version: this.version, id: `${createdAt.toString(36)}-${digest}`,
-      revision: digest, createdAt, items: Object.freeze(items), ...meta });
+    const signature = JSON.stringify(items.map(item => [item.questionKey, ...this.content(item)]));
+    if (signature !== this.signature) {
+      this.signature = signature;
+      this.revision++;
+    }
+    return Object.freeze({ ...meta, version: this.version, id: `${createdAt}-${this.revision}`,
+      revision: String(this.revision), createdAt, items: Object.freeze(items) });
   },
   same(left, right) {
-    return Boolean(left && right && left.questionKey === right.questionKey && left.type === right.type &&
-      left.title === right.title && JSON.stringify(left.options || []) === JSON.stringify(right.options || []) &&
-      JSON.stringify(left.matchingGroups || null) === JSON.stringify(right.matchingGroups || null) &&
-      JSON.stringify(left.existingAnswer ?? null) === JSON.stringify(right.existingAnswer ?? null));
+    return Boolean(left && right && left.questionKey === right.questionKey &&
+      JSON.stringify(this.content(left)) === JSON.stringify(this.content(right)));
   }
 };
 FK.question.model.snapshot = QuestionSnapshot;
