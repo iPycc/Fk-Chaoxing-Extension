@@ -5,7 +5,6 @@ const AIChat = {
   quickEffort: null, opening: null, launcher: null,
   snapshotId: '',
   autoApply: true,
-  preparingRequest: false,
   el(id) { return this.root?.getElementById(id); },
   clampPosition() {
     const host = this.root?.host;
@@ -46,10 +45,10 @@ const AIChat = {
     const check = async () => {
       if (this.root) { observer.disconnect(); return; }
       if (this.opening) return;
-      this.opening = this.scanQuestions();
+      this.opening = QuestionCollector.collectLive();
       try {
-        await this.opening;
-        if (this.questions.length) { await this.open(true); observer.disconnect(); }
+        const result = await this.opening;
+        if (result.status === 'stable' && !this.root) { await this.open(true); observer.disconnect(); }
       } catch (_) { /* The question frame may still be loading. */ }
       finally { this.opening = null; }
     };
@@ -66,9 +65,9 @@ const AIChat = {
     const host = document.createElement('div');
     host.id = 'fk-ai-chat-launcher';
     host.style.cssText = 'position:fixed!important;right:24px!important;bottom:24px!important;z-index:2147483641!important;width:48px!important;height:48px!important;';
-    const root = host.attachShadow({ mode: 'open' });
-    root.innerHTML = `<style>:host([hidden]){display:none!important}button{display:flex;align-items:center;justify-content:center;width:48px;height:48px;padding:8px;border:1px solid #d8dadd;border-radius:12px;background:white;cursor:pointer;box-shadow:0 2px 8px #0002}button:hover{background:#f3f4f6}button:focus-visible{outline:2px solid #70757a;outline-offset:2px}img{width:32px;height:32px;object-fit:contain}</style><button title="打开 AI 对话" aria-label="打开 AI 对话"><img src="${chrome.runtime.getURL('icons/chaoxing.png')}" alt="超星"></button>`;
-    root.querySelector('button').onclick = () => this.open().catch(error => this.task(error.message, 'error'));
+    const root = host.attachShadow({ mode: 'closed' });
+    root.innerHTML = `<style>:host([hidden]){display:none!important}button{display:flex;align-items:center;justify-content:center;width:48px;height:48px;padding:8px;border:1px solid rgba(15,23,42,.1);border-radius:16px;background:#fff;cursor:pointer;box-shadow:0 6px 20px rgba(15,23,42,.14),0 2px 6px rgba(15,23,42,.06);transition:transform .16s ease,box-shadow .16s ease,background-color .16s ease}button:hover{background:#f8fafc;transform:translateY(-2px);box-shadow:0 10px 26px rgba(15,23,42,.18),0 2px 8px rgba(15,23,42,.08)}button:active{transform:scale(.96)}button:focus-visible{outline:2px solid #1a73e8;outline-offset:2px}img{width:30px;height:30px;object-fit:contain}</style><button title="打开 AI 对话" aria-label="打开 AI 对话"><img src="${chrome.runtime.getURL('icons/chaoxing.png')}" alt="超星"></button>`;
+    root.querySelector('button').onclick = event => event.isTrusted && this.open().catch(error => this.task(error.message, 'error'));
     document.body.append(host);
     this.launcher = host;
   },
@@ -84,10 +83,17 @@ const AIChat = {
     if (!automatic) this.el('input').focus();
   },
   mount() {
+    if (document.head && !document.getElementById('fk-google-fonts')) {
+      const fontLink = document.createElement('link');
+      fontLink.id = 'fk-google-fonts';
+      fontLink.rel = 'stylesheet';
+      fontLink.href = 'https://fonts.loli.net/css2?family=Inter:wght@400;500;600&family=Noto+Sans+SC:wght@400;500;600&display=swap';
+      document.head.append(fontLink);
+    }
     const host = document.createElement('div');
     host.id = 'fk-ai-chat';
     document.body.append(host);
-    this.root = host.attachShadow({ mode: 'open' });
+    this.root = host.attachShadow({ mode: 'closed' });
     const css = document.createElement('link');
     css.rel = 'stylesheet';
     css.href = chrome.runtime.getURL('modules/ai/chat/main.css');
@@ -96,24 +102,287 @@ const AIChat = {
     panel.className = 'shell';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI 对话');
-    panel.innerHTML = `<header><strong>AI 对话</strong><select id="model-select" aria-label="当前模型" title="当前模型"></select>
-      <label class="effort-label" for="effort">思考等级</label><select id="effort" aria-label="思考等级">
-      <option value="">模型默认</option><option value="none">不思考</option><option value="low">Low</option>
-      <option value="medium">Medium</option><option value="high">High</option><option value="xhigh">XHigh</option><option value="max">Max</option></select>
-      <button id="minimize" title="收起对话" aria-label="收起对话" aria-expanded="true">−</button>
-      <button id="maximize" title="放大对话" aria-label="放大对话" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1"/></svg></button><button id="close" title="关闭" aria-label="关闭">×</button></header>
-      <div class="layout"><main><div id="feed" aria-live="polite"></div><div class="composer">
-      <details id="question-panel"><summary id="context-summary">引用题目</summary>
-      <div class="context-tools"><label class="all"><input type="checkbox" id="all" checked>整页题目</label><button id="refresh">刷新题目</button></div>
-      <div id="questions"></div><div class="target-row"><label for="target">作答目标</label><select id="target"><option value="all">所选全部题目</option></select></div>
-      <p id="context-note"></p>
-      <details id="preview-panel"><summary>查看发送内容</summary><pre id="preview-text"></pre></details></details>
-      <div id="references"></div><div id="session-references"></div>
-      <p id="usage-summary">上下文：—</p>
-      <p id="context-warning" role="status" hidden></p><textarea id="input" rows="3" placeholder="留空可直接生成并填写答案；讨论中确认的答案可直接填入…"></textarea>
-      <label class="write-option"><input type="checkbox" id="auto-apply" checked>自动写入</label>
-      <div class="actions"><button id="clear-context" title="清除本页对话记录，保留题目引用" disabled>清空上下文</button><button id="preview">预览</button><button id="regenerate" title="重新执行上一轮操作">重新生成</button><button id="stop" hidden>停止</button><button id="fill" disabled>填入答案</button><button id="send">生成答案</button></div><div id="status" role="status" hidden></div></main></div>`;
+    panel.innerHTML = `<header>
+      <div class="header-tools">
+        <button id="open-settings" class="icon-btn" type="button" title="模型与答题配置" aria-label="配置"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h8m4 0h4"/><circle cx="10" cy="7" r="2"/><circle cx="14" cy="17" r="2"/></svg></button>
+        <button id="clear-context" class="icon-btn" type="button" title="清空上下文（保留题目引用）" aria-label="清空上下文" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg></button>
+        <button id="regenerate" class="icon-btn" type="button" title="重新执行上一轮操作" aria-label="重新生成" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg></button>
+        <button id="preview" class="icon-btn" type="button" title="预览发送内容" aria-label="预览"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6z"/><circle cx="12" cy="12" r="2.5"/></svg></button>
+      </div>
+      <span class="header-divider" aria-hidden="true"></span>
+      <div class="window-controls">
+        <button id="minimize" class="icon-btn" type="button" title="收起对话" aria-label="收起对话" aria-expanded="true">−</button>
+        <button id="maximize" class="icon-btn" type="button" title="放大对话" aria-label="放大对话" aria-pressed="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="1"/></svg></button>
+        <button id="close" class="icon-btn" type="button" title="关闭" aria-label="关闭">×</button>
+      </div>
+    </header>
+    <div class="layout"><main>
+      <div id="settings-overlay" hidden></div>
+      <div id="feed" aria-live="polite"></div>
+      <div class="composer-dock">
+        <p id="context-warning" role="status" hidden></p>
+        <details id="question-panel">
+          <summary class="sr-only">引用题目</summary>
+          <div class="picker-popover">
+            <div class="picker-head">
+              <div class="picker-head-left">
+                <span class="picker-title">引用题目</span>
+                <span id="picker-count" class="picker-badge">0/0</span>
+              </div>
+              <div class="picker-head-actions">
+                <div class="context-tools"><label class="all"><input type="checkbox" id="all" checked>全选</label><button id="refresh" type="button">刷新</button></div>
+                <button id="picker-close" class="icon-btn" type="button" title="收起" aria-label="收起题目选择">×</button>
+              </div>
+            </div>
+            <div id="questions"></div>
+            <div class="picker-footer">
+              <div class="picker-footer-row">
+                <div class="target-row">
+                  <label for="target-trigger">作答目标</label>
+                  <select id="target" class="sr-only" tabindex="-1"><option value="all">所选全部题目</option></select>
+                  <div class="custom-select">
+                    <button id="target-trigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+                      <span id="target-trigger-label">所选全部题目</span>
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+                    </button>
+                    <div id="target-menu" role="listbox" hidden></div>
+                  </div>
+                </div>
+                <button id="preview-toggle" type="button" aria-expanded="false">发送内容</button>
+              </div>
+              <p id="context-note"></p>
+              <details id="preview-panel"><summary>查看发送内容</summary><pre id="preview-text"></pre></details>
+            </div>
+          </div>
+        </details>
+        <div class="composer-card">
+          <div class="chips-area"><div id="references"></div><div id="session-references"></div></div>
+          <textarea id="input" aria-label="对话内容" rows="1" placeholder="留空可直接生成并填写答案；发送内容后进入讨论模式…"></textarea>
+          <div class="composer-bar">
+            <div class="bar-left">
+              <button id="picker-toggle" class="plus-btn" type="button" title="选择引用题目" aria-label="引用题目" aria-expanded="false">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14"/><path d="M5 12h14"/></svg>
+                <span id="context-summary" class="plus-label">引用题目</span>
+              </button>
+              <label class="write-option" title="生成答案后自动写入页面"><input type="checkbox" id="auto-apply" checked><span class="toggle-dot" aria-hidden="true"></span><span class="write-label">自动写入</span></label>
+              <button id="fill" type="button" disabled>填入答案</button>
+            </div>
+            <div class="bar-right">
+              <div class="context-ring-wrap">
+                <div id="context-ring" class="context-ring" tabindex="0" role="img" aria-label="上下文占用：—">
+                  <svg viewBox="0 0 20 20" aria-hidden="true">
+                    <circle class="context-ring-track" cx="10" cy="10" r="7.5"/>
+                    <circle id="context-ring-fill" class="context-ring-fill" cx="10" cy="10" r="7.5" stroke-dasharray="47.12" stroke-dashoffset="47.12"/>
+                  </svg>
+                </div>
+                <span id="usage-summary" class="context-tooltip">上下文：—</span>
+              </div>
+              <div class="model-pill-wrap">
+                <select id="model-select" class="sr-only" aria-label="当前模型" tabindex="-1"></select>
+                <select id="effort" class="sr-only" aria-label="思考等级" tabindex="-1">
+                  <option value="">模型默认</option><option value="none">即时</option><option value="low">Low</option>
+                  <option value="medium">Medium</option><option value="high">High</option><option value="xhigh">XHigh</option><option value="max">Max</option>
+                </select>
+                <button id="model-trigger" type="button" aria-haspopup="true" aria-expanded="false" title="切换模型与思考力度">
+                  <span id="model-trigger-name">选择模型</span>
+                  <span id="model-trigger-effort"></span>
+                </button>
+                <div id="model-popover" hidden>
+                  <div id="codex-effort-view">
+                    <div class="codex-header">
+                      <span class="codex-spacer" aria-hidden="true"></span>
+                      <div class="codex-title-group">
+                        <span id="codex-effort-title">模型默认</span>
+                        <button id="codex-model-switch" type="button" title="切换模型">
+                          <span id="codex-model-switch-name">选择模型</span>
+                          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>
+                        </button>
+                      </div>
+                      <button id="codex-reset" type="button" title="恢复模型默认思考等级" aria-label="恢复默认">
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                      </button>
+                    </div>
+                    <div class="codex-slider-row">
+                      <div id="codex-track" role="slider" tabindex="0" aria-label="思考等级" aria-valuemin="0" aria-valuemax="5" aria-valuenow="0">
+                        <div id="codex-fill" data-empty="true"></div>
+                        <div class="codex-dots" aria-hidden="true"><span class="codex-dot"></span><span class="codex-dot"></span><span class="codex-dot"></span><span class="codex-dot"></span><span class="codex-dot"></span><span class="codex-dot"></span></div>
+                        <div id="codex-thumb"></div>
+                      </div>
+                    </div>
+                  </div>
+                  <div id="codex-models-view" hidden>
+                    <div class="codex-models-head">
+                      <button id="codex-back" type="button" title="返回思考力度调节" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg></button>
+                      <span class="codex-models-title">选择模型</span>
+                    </div>
+                    <div id="model-list" class="model-list"></div>
+                    <div class="codex-models-foot">
+                      <button id="codex-manage-models" type="button">配置模型</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <button id="send" type="button">生成答案</button>
+              <button id="stop" type="button" title="停止生成" aria-label="停止" hidden><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="2"/></svg></button>
+            </div>
+          </div>
+        </div>
+        <div id="status" role="status" hidden></div>
+      </div>
+    </main></div>`;
     this.root.append(panel);
+    const closePopovers = () => {
+      const mp = this.el('model-popover');
+      if (mp && !mp.hidden) { mp.hidden = true; this.el('model-trigger')?.setAttribute('aria-expanded', 'false'); }
+      const tm = this.el('target-menu');
+      if (tm && !tm.hidden) { tm.hidden = true; this.el('target-trigger')?.setAttribute('aria-expanded', 'false'); }
+      const qp = this.el('question-panel');
+      if (qp?.open) { qp.open = false; this.el('picker-toggle')?.setAttribute('aria-expanded', 'false'); }
+    };
+    this.closePopovers = closePopovers;
+    this.el('picker-toggle').onclick = () => {
+      const qp = this.el('question-panel');
+      const next = !qp.open;
+      closePopovers();
+      qp.open = next;
+      this.el('picker-toggle').setAttribute('aria-expanded', String(next));
+    };
+    this.el('picker-close').onclick = () => {
+      this.el('question-panel').open = false;
+      this.el('picker-toggle').setAttribute('aria-expanded', 'false');
+    };
+    this.el('question-panel').addEventListener('toggle', () => {
+      this.el('picker-toggle')?.setAttribute('aria-expanded', String(this.el('question-panel').open));
+      if (!this.el('question-panel').open) {
+        const tm = this.el('target-menu');
+        if (tm) tm.hidden = true;
+        this.el('target-trigger')?.setAttribute('aria-expanded', 'false');
+      }
+    });
+    this.el('target-trigger').onclick = () => {
+      const menu = this.el('target-menu');
+      const next = menu.hidden;
+      menu.hidden = !next;
+      this.el('target-trigger').setAttribute('aria-expanded', String(next));
+    };
+    this.el('preview-toggle').onclick = () => {
+      const pp = this.el('preview-panel');
+      pp.open = !pp.open;
+      this.el('preview-toggle').setAttribute('aria-expanded', String(pp.open));
+    };
+    this.el('preview-panel').addEventListener('toggle', () => {
+      this.el('preview-toggle')?.setAttribute('aria-expanded', String(this.el('preview-panel').open));
+    });
+    this.el('model-trigger').onclick = () => {
+      const mp = this.el('model-popover');
+      const next = mp.hidden;
+      closePopovers();
+      mp.hidden = !next;
+      this.el('model-trigger').setAttribute('aria-expanded', String(next));
+      if (next) {
+        this.el('codex-effort-view').hidden = false;
+        this.el('codex-models-view').hidden = true;
+        this.syncModelUI();
+      }
+    };
+    this.el('codex-model-switch').onclick = () => {
+      this.el('codex-effort-view').hidden = true;
+      this.el('codex-models-view').hidden = false;
+    };
+    this.el('codex-back').onclick = () => {
+      this.el('codex-models-view').hidden = true;
+      this.el('codex-effort-view').hidden = false;
+      this.syncModelUI();
+    };
+    const openSettings = (tab = 'models') => {
+      closePopovers();
+      const overlay = this.el('settings-overlay');
+      if (typeof AIChatSettings !== 'undefined') {
+        AIChatSettings.mount(overlay, { onClose: closeSettings });
+        overlay._openSettings?.(tab);
+      }
+      overlay.hidden = false;
+    };
+    const closeSettings = () => {
+      const overlay = this.el('settings-overlay');
+      if (overlay) overlay.hidden = true;
+    };
+    this.el('open-settings').onclick = () => {
+      const overlay = this.el('settings-overlay');
+      if (overlay.hidden) openSettings('models');
+      else closeSettings();
+    };
+    this.el('codex-manage-models').onclick = () => openSettings('models');
+    this.el('codex-reset').onclick = event => {
+      if (!event.isTrusted || this.pending) return;
+      this.setEffortValue('');
+    };
+    const track = this.el('codex-track');
+    const effortSteps = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+    const applyFromClientX = clientX => {
+      const rect = track.getBoundingClientRect();
+      if (!rect.width) return;
+      const pad = 15;
+      const ratio = Math.max(0, Math.min(1, (clientX - rect.left - pad) / Math.max(1, rect.width - pad * 2)));
+      const idx = Math.round(ratio * (effortSteps.length - 1));
+      this.setEffortValue(effortSteps[idx]);
+    };
+    track.addEventListener('pointerdown', event => {
+      if (!event.isTrusted || this.pending || event.button !== 0) return;
+      event.preventDefault();
+      track.classList.add('dragging');
+      track.setPointerCapture(event.pointerId);
+      applyFromClientX(event.clientX);
+      const onMove = next => applyFromClientX(next.clientX);
+      const onEnd = () => {
+        track.classList.remove('dragging');
+        track.removeEventListener('pointermove', onMove);
+        track.removeEventListener('pointerup', onEnd);
+        track.removeEventListener('lostpointercapture', onEnd);
+      };
+      track.addEventListener('pointermove', onMove);
+      track.addEventListener('pointerup', onEnd);
+      track.addEventListener('lostpointercapture', onEnd);
+    });
+    track.addEventListener('wheel', event => {
+      if (!event.isTrusted || this.pending) return;
+      event.preventDefault();
+      const cur = effortSteps.indexOf(this.el('effort').value);
+      const dir = event.deltaY < 0 || event.deltaX > 0 ? 1 : -1;
+      const base = cur < 0 ? (dir > 0 ? 0 : effortSteps.length - 1) : cur + dir;
+      const next = Math.max(0, Math.min(effortSteps.length - 1, base));
+      this.setEffortValue(effortSteps[next]);
+    }, { passive: false });
+    track.addEventListener('keydown', event => {
+      if (!event.isTrusted || this.pending) return;
+      if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return;
+      event.preventDefault();
+      const cur = effortSteps.indexOf(this.el('effort').value);
+      const dir = event.key === 'ArrowRight' || event.key === 'ArrowUp' ? 1 : -1;
+      const base = cur < 0 ? (dir > 0 ? 0 : effortSteps.length - 1) : cur + dir;
+      this.setEffortValue(effortSteps[Math.max(0, Math.min(effortSteps.length - 1, base))]);
+    });
+    panel.addEventListener('pointerdown', event => {
+      if (!event.target.closest('#model-popover, #model-trigger')) {
+        const mp = this.el('model-popover');
+        if (mp && !mp.hidden) { mp.hidden = true; this.el('model-trigger')?.setAttribute('aria-expanded', 'false'); }
+      }
+      if (!event.target.closest('.custom-select')) {
+        const tm = this.el('target-menu');
+        if (tm && !tm.hidden) { tm.hidden = true; this.el('target-trigger')?.setAttribute('aria-expanded', 'false'); }
+      }
+      if (!event.target.closest('#question-panel, #picker-toggle, #preview')) {
+        const qp = this.el('question-panel');
+        if (qp?.open) { qp.open = false; this.el('picker-toggle')?.setAttribute('aria-expanded', 'false'); }
+      }
+    });
+    const resizeInput = () => {
+      const field = this.el('input');
+      if (!field) return;
+      field.style.height = 'auto';
+      field.style.height = `${Math.min(140, Math.max(44, field.scrollHeight))}px`;
+    };
+    this.resizeInput = resizeInput;
     this.el('minimize').onclick = () => {
       const minimized = host.classList.toggle('minimized');
       this.el('minimize').textContent = minimized ? '+' : '−';
@@ -137,47 +406,49 @@ const AIChat = {
     this.bindDragging(panel.querySelector('header'));
     this.el('refresh').onclick = () => this.refresh();
     this.el('model-select').onchange = async event => {
-      await chrome.storage.local.set({ activeAiProfileId: event.target.value });
-      this.quickEffort = null;
-      const config = await AIApi.loadConfig();
-      this.el('effort').value = config.reasoningEffort;
-      this.loadContextInfo(config);
+      if (!event.isTrusted || this.pending) return;
+      await this.selectModel(event.target.value);
     };
-    this.el('effort').onchange = event => { this.quickEffort = event.target.value; };
+    this.el('effort').onchange = event => {
+      this.singleUseEffort = false;
+      this.quickEffort = event.target.value;
+      this.syncModelUI();
+    };
     this.el('all').onchange = event => {
       this.selected = event.target.checked
         ? new Set(this.questions.map((_, index) => index)) : new Set();
       this.renderQuestions();
     };
     this.el('target').onchange = () => this.updateContextSummary();
-    this.el('send').onclick = () => this.send();
-    this.el('fill').onclick = () => this.applyCached();
+    this.el('send').onclick = event => event.isTrusted && this.send();
+    this.el('fill').onclick = event => event.isTrusted && this.applyCached();
     this.el('auto-apply').onchange = async event => {
-      this.autoApply = event.target.checked;
-      await chrome.storage.local.set({ autoApplyAnswers: this.autoApply });
+      const checked = event.target.checked;
+      try {
+        await chrome.storage.local.set({ autoApplyAnswers: checked });
+        this.autoApply = checked;
+      } catch (error) {
+        event.target.checked = this.autoApply;
+        this.task(error.message, 'error');
+      }
       this.updateActions();
     };
-    this.el('input').oninput = () => this.updateActions();
+    this.el('input').oninput = () => { this.resizeInput?.(); this.updateActions(); };
     this.el('input').onkeydown = event => {
-      if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+      if (event.isTrusted && event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
         event.preventDefault(); this.send();
       }
     };
-    this.el('regenerate').onclick = () => this.regenerate();
+    this.el('regenerate').onclick = event => event.isTrusted && this.regenerate();
     this.el('clear-context').onclick = () => this.clearContext();
-    this.el('preview').onclick = async () => {
+    this.el('preview').onclick = () => this.runTask(async controller => {
       const config = await AIApi.loadConfig();
       if (this.quickEffort !== null) config.reasoningEffort = this.quickEffort;
       const settings = await AIConfig.loadBatchSettings();
       const input = this.el('input').value.trim();
       const mode = this.currentMode(input);
-      let request;
-      if (this.pending || this.preparingRequest) return;
-      this.preparingRequest = true;
-      this.setBusy(true);
-      try { request = await this.prepareRequest(mode, input); }
-      catch (error) { return this.task(error.message, 'error'); }
-      finally { this.preparingRequest = false; this.setBusy(Boolean(this.pending)); }
+      const request = await this.prepareRequest(mode, input);
+      controller.signal.throwIfAborted();
       const preview = req => this.batchRequests(req, settings.batchSize)
         .map(batch => ({ questions: this.batchLabel(batch), messages: this.messages(config, batch) }));
       this.el('preview-text').textContent = JSON.stringify({ ...settings,
@@ -187,7 +458,7 @@ const AIChat = {
         cachedAnswers: AIAnswerCache.count(this.snapshotId) }, null, 2);
       this.el('question-panel').open = true;
       this.el('preview-panel').open = true;
-    };
+    });
     this.el('stop').onclick = () => {
       this.pending?.controller.abort();
       this.task('正在停止请求和后续填写。');
@@ -201,35 +472,43 @@ const AIChat = {
       }
       if (changes.activeAiProfileId || changes.aiProfiles) {
         if (changes.aiProfiles) { this.lastUsage = null; this.contextError = null; }
-        await this.loadModels();
+        this.pending?.controller.abort();
+        const pending = this.pendingModelEffort;
+        this.pendingModelEffort = null;
+        this.quickEffort = pending && pending.id === changes.activeAiProfileId?.newValue ? pending.effort : null;
+        this.singleUseEffort = false;
+        try { await this.loadModels(); } catch (error) { this.task(error.message, 'error'); }
       }
     });
   },
-  async refresh() {
-    if (this.pending) return;
-    const stored = await chrome.storage.local.get('autoApplyAnswers');
-    this.autoApply = stored.autoApplyAnswers !== false;
-    this.el('auto-apply').checked = this.autoApply;
-    const selectedKeys = new Set(this.chosen().map(q => this.questionKey(q)));
-    const config = await AIApi.loadConfig();
-    this.el('effort').value = this.quickEffort ?? config.reasoningEffort;
-    await this.loadModels();
-    try {
+  async runTask(work) {
+    if (this.pending || FK.ai.fill.main?.isProcessing) return;
+    const controller = new AbortController();
+    this.pending = { controller };
+    this.setBusy(true);
+    try { await work(controller); }
+    catch (error) { this.task(controller.signal.aborted ? '已停止' : error.message, 'error'); }
+    finally { this.pending = null; this.setBusy(false); }
+  },
+  refresh() {
+    return this.runTask(async controller => {
+      const stored = await chrome.storage.local.get('autoApplyAnswers');
+      this.autoApply = stored.autoApplyAnswers !== false;
+      this.el('auto-apply').checked = this.autoApply;
+      await this.loadModels();
       await this.scanQuestions();
-      if (this.isDiscussion()) {
-        this.el('all').checked = false;
-        this.selected = new Set(this.questions.flatMap((q, index) => selectedKeys.has(this.questionKey(q)) ? [index] : []));
-      } else this.selected = new Set(this.questions.map((_, index) => index));
-      this.renderQuestions();
-    } catch (error) {
-      this.questions = []; this.selected.clear();
-      this.renderQuestions();
-      this.task(`提取题目失败：${error.message}`, 'error');
-    }
+      controller.signal.throwIfAborted();
+    });
   },
   async scanQuestions() {
+    const first = !this.snapshotId;
+    const keys = new Set(this.root ? this.chosen().map(q => this.questionKey(q)) : []);
+    const target = this.el('target');
+    const targetKey = target?.value && target.value !== 'all' ? this.questions[Number(target.value)]?.questionKey : null;
     const result = await QuestionCollector.collectLive();
     if (result.status !== 'stable') throw new Error(QuestionReport.message(result.diagnostics));
+    this.pending?.controller.signal.throwIfAborted();
+    const previous = this.snapshotId;
     this.snapshotId = result.snapshot.revision;
     this.questions = result.sections.flatMap(section => section.questions);
     this.questions.forEach((question, index) => {
@@ -237,22 +516,157 @@ const AIChat = {
       question.questionKey ||= result.snapshot.items[index]?.questionKey;
       question.editorState ??= this.editorState(question);
     });
+    AIAnswerCache.carry(previous, this.snapshotId, this.questions);
+    if (!this.root) return;
+    this.selected = new Set(this.questions.flatMap((q, index) => first || keys.has(this.questionKey(q)) ? [index] : []));
+    this.el('all').checked = (first || this.el('all').checked) && this.selected.size === this.questions.length;
+    this.renderQuestions();
+    if (targetKey) {
+      const index = this.questions.findIndex(question => question.questionKey === targetKey);
+      target.value = index < 0 ? '' : String(index);
+      if (index < 0) throw new Error('原作答目标已移除，请重新选择');
+    }
   },
   async loadModels() {
+    const revision = this.modelRevision = (this.modelRevision || 0) + 1;
     const data = await chrome.storage.local.get(['aiProfiles', 'activeAiProfileId', 'aiConfig']);
-    const profiles = Array.isArray(data.aiProfiles) && data.aiProfiles.length
-      ? data.aiProfiles : (data.aiConfig ? [data.aiConfig] : []);
+    if (revision !== this.modelRevision) return;
+    const { valid: profiles } = AIConfig.storedProfiles(data.aiProfiles);
+    this.profiles = profiles;
     const select = this.el('model-select');
     select.replaceChildren();
     for (const profile of profiles) {
       const label = `${profile.name || '未命名模型'}:${profile.model || '未配置 ID'}`;
       select.append(new Option(label, profile.id || 'default'));
     }
-    if (!profiles.length) select.append(new Option('未配置模型', ''));
-    const active = profiles.find(profile => profile.id === data.activeAiProfileId) || profiles[0];
+    let active;
+    try {
+      active = AIConfig.selected(data);
+      if (active && !profiles.length) {
+        this.profiles = [active];
+        select.append(new Option(this.modelLabel(active), active.id || 'default'));
+      }
+      if (!active) select.append(new Option('未配置模型', ''));
+    }
+    catch (error) {
+      select.prepend(new Option('请选择模型', ''));
+      this.task(error.message, 'error');
+    }
+    this.el('effort').value = this.quickEffort ?? active?.reasoningEffort ?? '';
     select.value = active?.id || (active ? 'default' : '');
     select.title = active ? `${active.name || '未命名模型'}:${active.model || '未配置 ID'}` : '未配置模型';
-    this.loadContextInfo(active ? AIApi.normalizeConfig(active) : null);
+    this.syncModelUI();
+    this.loadContextInfo(active || null);
+  },
+  async selectModel(value, effortOverride = null) {
+    if (this.pending) return;
+    const select = this.el('model-select');
+    const effort = this.el('effort');
+    const sameModel = select && select.value === value;
+    try {
+      if (sameModel) {
+        if (effortOverride !== null) {
+          this.singleUseEffort = false;
+          this.quickEffort = effortOverride;
+          if (effort) effort.value = effortOverride;
+        }
+        this.syncModelUI();
+        return;
+      }
+      this.pendingModelEffort = effortOverride !== null ? { id: value, effort: effortOverride } : null;
+      await chrome.storage.local.set({ activeAiProfileId: value });
+      if (select) select.value = value;
+      if (effortOverride !== null) {
+        this.singleUseEffort = false;
+        this.quickEffort = effortOverride;
+        if (effort) effort.value = effortOverride;
+      }
+      this.syncModelUI();
+    } catch (error) {
+      this.pendingModelEffort = null;
+      if (select) select.value = this.currentConfig?.id || '';
+      this.syncModelUI();
+      this.task(error.message, 'error');
+    }
+  },
+  setEffortValue(value) {
+    if (this.pending) return;
+    const effort = this.el('effort');
+    this.singleUseEffort = false;
+    this.quickEffort = value;
+    if (effort) effort.value = value;
+    this.syncModelUI();
+  },
+  effortLabel(value) {
+    return ({ '': '默认', none: '即时', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max' })[value] ?? value;
+  },
+  syncModelUI() {
+    const select = this.el('model-select');
+    const effort = this.el('effort');
+    const list = this.el('model-list');
+    const triggerName = this.el('model-trigger-name');
+    const triggerEffort = this.el('model-trigger-effort');
+    if (!select || !effort || !list) return;
+    const selectedOption = select.selectedOptions?.[0] || Array.from(select.options).find(o => o.value === select.value);
+    const fullLabel = selectedOption?.textContent || '未配置模型';
+    const shortName = fullLabel.includes(':') ? fullLabel.split(':').slice(1).join(':') || fullLabel : fullLabel;
+    const curEffort = effort.value || '';
+    if (triggerName) triggerName.textContent = shortName;
+    if (triggerEffort) triggerEffort.textContent = curEffort ? this.effortLabel(curEffort) : '';
+    const trigger = this.el('model-trigger');
+    if (trigger) {
+      trigger.dataset.effort = curEffort;
+      trigger.title = `${fullLabel} · 思考力度：${curEffort ? this.effortLabel(curEffort) : '模型默认'}`;
+    }
+    const titleEl = this.el('codex-effort-title');
+    const switchName = this.el('codex-model-switch-name');
+    const track = this.el('codex-track');
+    const fill = this.el('codex-fill');
+    const thumb = this.el('codex-thumb');
+    if (titleEl) {
+      titleEl.textContent = curEffort ? this.effortLabel(curEffort) : '模型默认';
+      titleEl.dataset.muted = String(!curEffort || curEffort === 'none');
+    }
+    if (switchName) switchName.textContent = shortName;
+    if (track && fill && thumb) {
+      const steps = ['none', 'low', 'medium', 'high', 'xhigh', 'max'];
+      const idx = steps.indexOf(curEffort);
+      const ratio = idx < 0 ? 0 : idx / (steps.length - 1);
+      const thumbSize = 26;
+      const trackWidth = track.clientWidth || 242;
+      const travel = Math.max(0, trackWidth - thumbSize - 4);
+      const leftPx = 2 + Math.round(travel * ratio);
+      thumb.style.left = `${leftPx}px`;
+      fill.style.width = `${leftPx + thumbSize + 2}px`;
+      fill.dataset.empty = String(idx <= 0);
+      track.setAttribute('aria-valuenow', String(Math.max(0, idx)));
+      track.setAttribute('aria-valuetext', curEffort ? this.effortLabel(curEffort) : '模型默认');
+    }
+    list.replaceChildren();
+    for (const option of select.options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `model-option${option.value === select.value ? ' active' : ''}`;
+      btn.disabled = !option.value;
+      const text = document.createElement('span');
+      text.className = 'model-option-text';
+      text.textContent = option.textContent;
+      text.title = option.textContent;
+      btn.append(text);
+      if (option.value === select.value) {
+        const check = document.createElement('span');
+        check.className = 'effort-option-check';
+        check.textContent = '✓';
+        btn.append(check);
+      }
+      btn.onclick = event => {
+        if (!event.isTrusted || !option.value) return;
+        this.selectModel(option.value);
+        this.el('codex-models-view').hidden = true;
+        this.el('codex-effort-view').hidden = false;
+      };
+      list.append(btn);
+    }
   },
   modelLabel(config) {
     return `${config.name || '未命名模型'}:${config.model || '未配置 ID'}`;
@@ -262,7 +676,7 @@ const AIChat = {
     const target = this.el('target');
     const previousTarget = target.value;
     list.replaceChildren();
-    target.replaceChildren(new Option(this.isDiscussion() ? '已加入对话的全部题目' : '所选全部题目', 'all'));
+    target.replaceChildren(new Option('所选全部题目', 'all'));
     this.questions.forEach((q, index) => {
       const row = document.createElement('label');
       const check = document.createElement('input');
@@ -281,17 +695,58 @@ const AIChat = {
       }
     });
     if (Array.from(target.options).some(option => option.value === previousTarget)) target.value = previousTarget;
-    this.el('context-note').textContent = `${this.questions.length} 道题；请求按总体设置分批。首次留空生成并填写；讨论时勾选题目仅作为本轮待发送资料，发送后自动取消勾选。已加入的题目无需重复选择。清空上下文才恢复直接生成。程序题会附带可读取的现有代码。`;
+    this.syncTargetUI();
+    this.el('context-note').textContent = `共 ${this.questions.length} 题 · 讨论保留已加入资料，程序题自动附带代码`;
     this.updateContextSummary();
+  },
+  syncTargetUI() {
+    const target = this.el('target');
+    const menu = this.el('target-menu');
+    const label = this.el('target-trigger-label');
+    if (!target || !menu || !label) return;
+    const selectedOption = target.selectedOptions?.[0] || Array.from(target.options).find(o => o.value === target.value);
+    label.textContent = selectedOption?.textContent || '所选全部题目';
+    menu.replaceChildren();
+    for (const option of target.options) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.setAttribute('role', 'option');
+      btn.className = `custom-select-option${option.value === target.value ? ' active' : ''}`;
+      const text = document.createElement('span');
+      text.textContent = option.textContent;
+      btn.append(text);
+      if (option.value === target.value) {
+        const check = document.createElement('span');
+        check.className = 'effort-option-check';
+        check.textContent = '✓';
+        btn.append(check);
+      }
+      btn.onclick = () => {
+        target.value = option.value;
+        menu.hidden = true;
+        this.el('target-trigger')?.setAttribute('aria-expanded', 'false');
+        this.syncTargetUI();
+        this.updateContextSummary();
+      };
+      menu.append(btn);
+    }
   },
   updateContextSummary() {
     const count = this.el('all').checked ? this.questions.length : this.selected.size;
-    this.el('context-summary').textContent = count ? '编辑题目引用' : '＋ 引用题目';
+    this.el('context-summary').textContent = count ? `已选 ${count} 题` : '引用题目';
+    const badge = this.el('picker-count');
+    if (badge) badge.textContent = `${count}/${this.questions.length}`;
+    this.el('picker-toggle')?.classList.toggle('has-selection', count > 0);
     this.el('references').replaceChildren();
     const context = this.chosen().map(q => this.snapshot(q));
     if (context.length) {
       const pending = this.reference(context, [], true, 'selected');
-      pending.querySelector('summary').textContent = `本轮待发送 · 第 ${context.map(q => q.index).join('、')} 题`;
+      const summary = pending.querySelector('summary');
+      const compact = context.length <= 4
+        ? `待发送 · 第 ${context.map(q => q.index).join('、')} 题`
+        : `待发送 · ${context.length} 题 (第 ${context[0].index}–${context.at(-1).index} 题)`;
+      summary.textContent = compact;
+      summary.title = `本轮待发送 · 第 ${context.map(q => q.index).join('、')} 题`;
       this.el('references').append(pending);
     }
     this.el('session-references').replaceChildren();
@@ -305,17 +760,12 @@ const AIChat = {
   chosen() { return this.questions.filter((_, index) => this.el('all').checked || this.selected.has(index)); },
   targets(context) {
     const value = this.el('target').value;
-    return value === 'all' ? context : [this.questions[Number(value)]].filter(Boolean);
+    if (value === 'all') return context;
+    const question = value && this.questions[Number(value)];
+    return question && context.some(item => this.questionKey(item) === this.questionKey(question)) ? [question] : [];
   },
   snapshot(q) {
-    return { id: q.id, questionKey: q.questionKey || QuestionKey.from(q), index: q.index, type: q.type, title: q.title, options: q.options, blankCount: q.blankCount,
-      exam: q.exam,
-      parentTitle: q.parentTitle, parentId: q.parentId, subquestionId: q.subquestionId, images: q.images, parentImages: q.parentImages,
-      examContainerId: q.examContainerId,
-      subquestionNumber: q.subquestionNumber,
-      existingAnswer: q.existingAnswer,
-      answerDraft: q.type === 'programming' ? q.answerDraft : undefined,
-      codeStatus: q.type === 'programming' ? q.codeStatus : undefined, matchingGroups: q.matchingGroups, sortingLabels: q.sortingLabels };
+    return QuestionSnapshot.question(q);
   },
   editorState(q) {
     if (q.remote) return q.editorState;
@@ -326,42 +776,35 @@ const AIChat = {
   },
   async prepareRequest(mode, input, prior) {
     const selected = prior ? (mode === 'chat' ? [] : prior.context || []) : this.chosen();
-    const allSelected = !prior && this.el('all').checked;
     const targetAll = this.el('target').value === 'all';
     const targets = prior?.target || this.targets(selected);
-    const selectedKeys = new Set(selected.map(q => this.questionKey(q)));
-    const targetKey = !targetAll && !prior ? this.questionKey(targets[0] || {}) : null;
-    // Refresh the frame bridge as well as local DOM before constructing any payload.
-    // Refreshing only local containers would leave remote snapshots unchanged.
     await this.scanQuestions();
     const fresh = new Map(this.questions.map(q => [this.questionKey(q), q]));
-    this.selected = new Set(this.questions.flatMap((q, index) => selectedKeys.has(this.questionKey(q)) ? [index] : []));
-    this.renderQuestions();
-    if (targetKey) {
-      const index = this.questions.findIndex(q => this.questionKey(q) === targetKey);
-      if (index >= 0) this.el('target').value = String(index);
-    }
     const current = item => {
       const question = fresh.get(this.questionKey(item));
       if (!question) throw new Error(`第 ${item.index} 题已不在当前答题页面，请重新选择题目`);
       return this.snapshot(question);
     };
     // Never recover a disappeared selection from a saved request or conversation.
-    const refreshed = selected.map(current);
-    const references = allSelected ? this.questions.map(q => this.snapshot(q)) : refreshed;
+    const references = selected.map(current);
     const known = new Map(this.contextQuestions.map(q => [this.questionKey(q), q]));
+    if (prior && mode === 'chat') {
+      const scope = new Set(prior.contextKeys || prior.context?.map(q => this.questionKey(q)) || []);
+      for (const key of known.keys()) if (!scope.has(key)) known.delete(key);
+      if (scope.size !== known.size) throw new Error('原讨论题目已失效，请重新选择');
+    }
     const addedKeys = [], updatedKeys = [];
     if (mode === 'chat') {
       for (const [key, previous] of known) {
         const question = current(previous);
-        if (JSON.stringify(previous) !== JSON.stringify(question)) updatedKeys.push(key);
+        if (!QuestionSnapshot.same(previous, question)) updatedKeys.push(key);
         known.set(key, question);
       }
     }
     for (const q of references) {
       const key = this.questionKey(q), previous = known.get(key);
       if (!previous) addedKeys.push(key);
-      else if (JSON.stringify(previous) !== JSON.stringify(q) && !updatedKeys.includes(key)) updatedKeys.push(key);
+      else if (!QuestionSnapshot.same(previous, q) && !updatedKeys.includes(key)) updatedKeys.push(key);
       known.set(key, q);
     }
     const context = mode === 'chat' ? [...known.values()] : references;
@@ -394,8 +837,11 @@ const AIChat = {
     this.history.push({ role: 'user', text, request: stored });
     this.addBubble('user', text, '', stored);
     this.el('input').value = '';
-    this.el('all').checked = false;
-    this.selected.clear();
+    this.resizeInput?.();
+    if (request.mode === 'chat') {
+      this.el('all').checked = false;
+      this.selected.clear();
+    }
     this.renderQuestions();
   },
   isDiscussion() {
@@ -404,8 +850,9 @@ const AIChat = {
   },
   currentMode(input = this.el('input').value.trim()) { return this.isDiscussion() || input ? 'chat' : 'answer'; },
   clearContext() {
-    if (this.pending || this.preparingRequest) return;
+    if (this.pending) return;
     this.history = [];
+    this.contextEndpoint = null;
     this.discussionMode = false;
     this.contextQuestions = []; this.lastReferenceKeys = []; this.lastUsage = null; this.contextError = null;
     this.el('preview-text').textContent = '';
@@ -422,8 +869,7 @@ const AIChat = {
         item.thought || this.thoughtNote(item.thoughtStatus), item);
     });
     if (!this.history.length) {
-      const empty = document.createElement('p'); empty.className = 'empty-state';
-      empty.textContent = '引用本页题目，询问答案、解析或解题方法。'; feed.append(empty);
+      /* Intentionally left blank for a clean minimalist canvas. */
     }
     this.updateActions();
   },
@@ -535,37 +981,40 @@ const AIChat = {
     return AIAnswerRunner.retry(work, maxRetries, job.controller.signal,
       (error, attempt) => this.task(`${label}失败，准备第 ${attempt}/${maxRetries} 次重试：${error.message}`));
   },
-  async send(mode, prior) {
-    if (this.pending || this.preparingRequest) return;
-    this.preparingRequest = true;
-    this.setBusy(true);
-    try { await this.sendPrepared(mode, prior); }
-    catch (error) { this.task(error.message, 'error'); }
-    finally { this.preparingRequest = false; this.setBusy(Boolean(this.pending)); }
+  send(mode, prior) {
+    return this.runTask(controller => this.sendPrepared(mode, prior, controller));
   },
-  async sendPrepared(mode, prior) {
-    if (this.pending) return;
+  async sendPrepared(mode, prior, controller) {
     const input = prior?.input ?? this.el('input').value.trim();
     mode ??= this.currentMode(input);
     if (mode === 'answer' && this.isDiscussion()) return this.task('当前处于讨论模式，请先清空上下文再直接生成答案。', 'error');
     if (mode === 'chat' && !input && (prior || !this.chosen().length)) return;
     const request = await this.prepareRequest(mode, input, prior);
+    controller.signal.throwIfAborted();
     if (mode !== 'chat' && !request.target.length) return this.task('请先选择作答目标', 'error');
     if (mode === 'chat' && !input) {
       this.acceptRequest(request);
       return this.task('题目资料已加入对话，可直接输入内容继续讨论。未调用模型。', 'success');
     }
     const config = await AIApi.loadConfig();
+    const defaultEffort = config.reasoningEffort;
     if (this.quickEffort !== null) config.reasoningEffort = this.quickEffort;
     try { AIApi.validateConfig(config); } catch (error) { return this.task(error.message, 'error'); }
     const settings = await AIConfig.loadBatchSettings();
-    if (this.pending) return;
-    if (!this.currentConfig) this.currentConfig = config;
+    controller.signal.throwIfAborted();
+    if (this.currentConfig && AIConfig.contextIdentity(this.currentConfig) !== AIConfig.contextIdentity(config)) {
+      throw new Error('模型设置已变化，请核对当前模型后重试');
+    }
+    if (this.contextEndpoint && this.contextEndpoint !== config.baseUrl) {
+      throw new Error('接口地址已变化，请先清空上下文或切回原模型，避免发送之前的对话');
+    }
+    this.contextEndpoint = config.baseUrl;
+    this.currentConfig = config;
     request.configId = config.id;
     const historyIndex = prior ? this.history.findLastIndex(item => item.role === 'user' && item.request === prior) : -1;
     const history = prior ? this.history.slice(0, historyIndex) : this.history.slice();
     const batches = this.batchRequests(request, settings.batchSize);
-    const job = { controller: new AbortController(), completed: 0, failures: [], failedQuestions: new Set(),
+    const job = { controller, completed: 0, failures: [], failedQuestions: new Set(),
       unansweredQuestions: new Set(), offered: 0, written: 0, maxInputTokens: null,
       timeouts: settings, timeoutSeconds: settings.idleTimeoutSeconds, applyQueue: Promise.resolve(),
       autoApply: this.autoApply };
@@ -573,8 +1022,11 @@ const AIChat = {
     this.pending = job;
     this.setBusy(true);
     try {
-      if (!prior) {
-        this.acceptRequest(request);
+      if (!prior) this.acceptRequest(request);
+      else {
+        this.history = this.history.filter((item, index) => index <= historyIndex || item.request?.localOnly);
+        AIAnswerCache.remove(this.snapshotId, AIAnswerPlan.questions(request));
+        this.renderHistory();
       }
       this.task(`共 ${batches.length} 批，每批最多引用 ${settings.batchSize} 题，同时处理 ${Math.min(settings.concurrency, batches.length)} 批；首次响应 ${settings.firstByteTimeoutSeconds} 秒，流空闲 ${settings.idleTimeoutSeconds} 秒。`);
       let nextBatch = 0;
@@ -640,19 +1092,23 @@ const AIChat = {
           }
         }
       };
-      await AIAnswerRunner.pool(Math.min(settings.concurrency, batches.length), worker);
+      await AIAnswerRunner.pool(Math.min(settings.concurrency, batches.length), worker, controller);
       this.task(`${job.controller.signal.aborted ? '已停止' : '处理结束'}：完成 ${job.completed}/${batches.length} 批` +
         `${job.offered ? `，提供 ${job.offered} 道题答案，写入 ${job.written} 道题` : ''}` +
         `${job.failures.length ? `；失败：${job.failures.join('、')}，可重新选择这些题目重试` : ''}` +
         `${job.unansweredQuestions.size ? `；第 ${[...job.unansweredQuestions].join('、')} 题在聊天中未确定答案，未填写` : ''}` +
         `${job.saved ? `，其中 ${job.saved} 题已填写并暂存` : ''}` +
         `${job.applyError ? `；已暂停后续填写：${job.applyError.message}` : ''}` +
-        `${job.failedQuestions.size ? `；第 ${[...job.failedQuestions].join('、')} 题${job.applyError ? '暂存未确认' : '写入失败'}，请刷新题目后重试` : ''}。`,
+        this.writeFailures(job),
         job.failures.length || job.failedQuestions.size ? 'error' : 'info');
     } catch (error) { this.task(error.message, 'error'); }
     finally {
-      this.pending = null;
-      this.setBusy(false);
+      if (this.singleUseEffort) {
+        this.quickEffort = null;
+        this.singleUseEffort = false;
+        this.el('effort').value = defaultEffort;
+        this.syncModelUI();
+      }
     }
   },
   streamReply(config, request, history, job, assistant, thoughtView) {
@@ -669,7 +1125,7 @@ const AIChat = {
       const startedAt = performance.now();
       let port, finished = false, keepAliveTimer, thoughtTimer, thoughtDurationMs;
       let rawText = '', text = '', envelope, thought = '', thoughtStatus = 'not_returned', usage, protocolState;
-      let thoughtBlocks = [];
+      let thoughtBlocks = [], markerFound = false;
       const updateElapsed = () => {
         thoughtView.elapsed.textContent = `${Math.floor((thoughtDurationMs ?? performance.now() - startedAt) / 1000)} 秒`;
       };
@@ -704,8 +1160,14 @@ const AIChat = {
           if (finished) return;
           if (message.type === 'delta') {
             if (message.delta?.trim() && thoughtDurationMs === undefined) stopThinking();
+            const start = text.length;
             rawText += message.delta;
-            text = AIAnswerEnvelope.visible(rawText, request.protocolToken);
+            if (!markerFound) {
+              const chunk = rawText.slice(start);
+              const visible = AIAnswerEnvelope.visible(chunk, request.protocolToken);
+              markerFound = chunk.includes(AIAnswerEnvelope.markers(request.protocolToken).open);
+              text += visible;
+            }
             assistant.body.textContent = text;
             assistant.box.scrollIntoView({ block: 'end' });
           }
@@ -798,57 +1260,55 @@ const AIChat = {
     entries.forEach(({ index, answer }) => AIAnswerCache.put(this.snapshotId, questions[index], answer));
     this.updateActions();
   },
-  async applyCached() {
-    if (this.pending) return;
-    try {
+  applyCached() {
+    return this.runTask(async controller => {
+      const selected = this.chosen();
+      if (!selected.length) throw new Error('请先勾选需要填写的题目');
       await this.scanQuestions();
-      const entries = AIAnswerCache.get(this.snapshotId, this.questions);
-      if (!entries.length) return this.task('当前页面没有可填写的已校验答案。', 'error');
-      const job = { controller: new AbortController(), failedQuestions: new Set(), offered: 0, written: 0,
+      const target = this.targets(this.chosen());
+      const entries = AIAnswerCache.get(this.snapshotId, target);
+      if (!entries.length) throw new Error('勾选的题目没有可填写的已校验答案。');
+      const job = { controller, failedQuestions: new Set(), offered: 0, written: 0,
         timeoutSeconds: (await AIConfig.loadBatchSettings()).idleTimeoutSeconds };
-      await this.offerAnswers(entries, { mode: 'answer', target: this.questions, context: this.questions }, job);
-      this.task(`已从本地答案缓存写入 ${job.written} 道题。`, job.failedQuestions.size ? 'error' : 'success');
-    } catch (error) { this.task(error.message, 'error'); }
+      controller.signal.throwIfAborted();
+      await this.offerAnswers(entries, { mode: 'answer', target, context: target }, job);
+      if (job.applyError) return this.task(job.applyError.message, 'error');
+      this.task(`已从本地答案缓存写入 ${job.written} 道题。` + this.writeFailures(job), job.failedQuestions.size ? 'error' : 'success');
+    });
+  },
+  writeFailures(job) {
+    const failed = [...job.failedQuestions].filter(index => !job.incomplete?.has(index));
+    const details = Array.from(job.incomplete || [], ([index, message]) => `第 ${index} 题：${message}`);
+    if (failed.length && !job.applyError) details.push(`第 ${failed.join('、')} 题写入失败，请刷新题目后重试`);
+    return details.length ? ' ' + details.join('。') : '';
   },
   async offerAnswers(entries, request, job) {
     for (const { index, answer } of entries) {
       job.controller.signal.throwIfAborted();
       const snap = request.target[index];
-      const q = this.questions.find(q => q.index === snap.index && q.id === snap.id && q.title === snap.title);
-      const current = q && (q.remote ? q : q.container
-        ? AIAnswerCore.parseQuestionContainer(q.container, q.docRef, q.sectionHeader) : null);
-      if (!current || current.id !== snap.id || current.title !== snap.title || current.type !== snap.type || !QuestionContainers.sameContext(current, snap) ||
-          JSON.stringify(current.options) !== JSON.stringify(snap.options) ||
-          JSON.stringify(current.existingAnswer) !== JSON.stringify(snap.existingAnswer) ||
-          (snap.type === 'programming' && current.answerDraft !== snap.answerDraft) ||
-          JSON.stringify(current.matchingGroups) !== JSON.stringify(snap.matchingGroups) || this.editorState(q) !== q.editorState) {
+      const q = this.questions.find(q => q.questionKey === snap.questionKey);
+      if (!q || q.id !== snap.id || !QuestionSnapshot.same(q, snap)) {
         job.failedQuestions.add(snap.index);
         this.task(`题目 ${snap.index} 或答题区已变化，拒绝写入`, 'error'); continue;
       }
       const card = document.createElement('div'); card.className = 'candidate';
       const code = document.createElement('pre'); code.textContent = JSON.stringify(answer, null, 2);
       const apply = document.createElement('button'); apply.textContent = `写入题目 ${q.index}`;
-      apply.onclick = async () => {
+      const revision = this.snapshotId;
+      const write = async () => {
         apply.disabled = true;
         try {
           job.controller.signal.throwIfAborted();
-          if (!q.remote) {
-            const fresh = AIAnswerCore.parseQuestionContainer(q.container, q.docRef, q.sectionHeader);
-            if (!fresh || fresh.id !== snap.id || fresh.title !== snap.title || fresh.type !== snap.type ||
-                !QuestionContainers.sameContext(fresh, snap) ||
-                JSON.stringify(fresh.options) !== JSON.stringify(snap.options) ||
-                JSON.stringify(fresh.existingAnswer) !== JSON.stringify(snap.existingAnswer) ||
-                (snap.type === 'programming' && fresh.answerDraft !== snap.answerDraft) ||
-                JSON.stringify(fresh.matchingGroups) !== JSON.stringify(snap.matchingGroups) || this.editorState(q) !== q.editorState) {
-              throw new Error('题目或答题区已变化，请刷新后重新生成');
-            }
-          }
+          if (this.snapshotId !== revision || !this.questions.includes(q)) throw new Error('请根据最新题目重新生成答案');
           const options = { signal: job.controller.signal, timeoutSeconds: job.timeoutSeconds };
           const remoteResult = q.remote ? await this.applyRemote(q, snap, answer, options) : null;
           const applied = q.remote ? remoteResult : await AIAnswerCore.applyAnswerToQuestion(q, answer, options);
           job.controller.signal.throwIfAborted();
           if (applied?.status === 'partial' || applied?.status === 'incomplete') {
             apply.textContent = applied.message;
+            job.failedQuestions.add(q.index);
+            job.incomplete ??= new Map();
+            job.incomplete.set(q.index, applied.message);
             this.task('题目 ' + q.index + '：' + applied.message, 'info');
             return;
           }
@@ -863,6 +1323,7 @@ const AIChat = {
           }
           apply.textContent = q.exam ? '已填写并暂存' : '已写入';
           if (q.exam) job.saved = (job.saved || 0) + 1;
+          AIAnswerCache.remove(this.snapshotId, [q]);
           job.failedQuestions.delete(q.index);
           job.written++;
           this.task(`已写入 ${job.written} 道题${job.saved ? `，其中 ${job.saved} 题已填写并暂存` : ''}`, 'success');
@@ -877,9 +1338,13 @@ const AIChat = {
           this.task(`题目 ${q.index} 写入失败：${error.message}`, 'error');
         }
       };
+      apply.onclick = event => {
+        if (!event.isTrusted || !this.chosen().includes(q)) return this.task('请先勾选这道题', 'error');
+        return this.runTask(controller => { job.controller = controller; return write(); });
+      };
       card.append(code, apply); this.el('feed').append(card);
       job.offered++;
-      if (job.autoApply !== false) await apply.onclick();
+      if (job.autoApply !== false) await write();
     }
   },
   task(message, type = 'info') {
@@ -920,8 +1385,21 @@ const AIChat = {
     const limit = this.contextInfo?.identity === identity ? this.contextInfo.maxInputTokens : null;
     const input = usage?.inputTokens ?? null;
     const ratio = input !== null && limit ? input / limit : null;
-    this.el('usage-summary').textContent = `上下文：${this.formatTokenCount(input)}`;
     const error = this.contextError?.identity === identity ? this.contextError : null;
+    const pct = ratio !== null ? Math.min(100, Math.max(0, Math.round(ratio * 100))) : null;
+    const text = input !== null && limit
+      ? `上下文：${this.formatTokenCount(input)} / ${this.formatTokenCount(limit)} (${pct}%)`
+      : `上下文：${this.formatTokenCount(input)}`;
+    this.el('usage-summary').textContent = text;
+    const ring = this.el('context-ring');
+    const fill = this.el('context-ring-fill');
+    if (ring && fill) {
+      const circumference = 2 * Math.PI * 7.5;
+      const progress = error ? 1 : ratio !== null ? Math.min(1, Math.max(0.06, ratio)) : input ? 0.25 : 0;
+      fill.setAttribute('stroke-dashoffset', (circumference * (1 - progress)).toFixed(2));
+      ring.dataset.level = error || (ratio !== null && ratio >= 0.9) ? 'danger' : ratio !== null && ratio >= 0.7 ? 'warn' : 'normal';
+      ring.setAttribute('aria-label', text);
+    }
     const warning = this.el('context-warning');
     warning.hidden = !error && !(ratio >= 0.8);
     warning.textContent = error
@@ -929,26 +1407,34 @@ const AIChat = {
       : ratio >= 0.8 ? '上下文接近上限，建议先填入已确定答案，再清空上下文，继续讨论剩余题目。' : '';
   },
   updateActions() {
-    const busy = Boolean(this.pending) || this.preparingRequest;
+    const busy = Boolean(this.pending);
     const input = this.el('input').value.trim();
     const selected = this.chosen();
     const hasTarget = this.targets(this.isDiscussion() ? this.contextQuestions : selected).length > 0;
     const chatting = this.currentMode(input) === 'chat';
     this.el('send').textContent = chatting ? '发送' : '生成答案';
+    this.el('send').classList.toggle('is-chat', chatting);
     this.el('send').disabled = busy || (chatting ? !input && !selected.length : !hasTarget);
     this.el('input').placeholder = this.isDiscussion()
       ? '输入内容继续讨论；也可勾选新题后发送资料。确定答案后点击“填入答案”。'
       : this.autoApply ? '留空可直接生成并填写答案；发送内容后进入讨论模式…'
       : '留空可生成答案；确认后点击“填入答案”…';
-    this.el('fill').disabled = busy || AIAnswerCache.count(this.snapshotId) === 0;
+    this.el('fill').disabled = busy || !AIAnswerCache.get(this.snapshotId, this.targets(selected)).length;
     this.el('regenerate').disabled = busy || !this.history.some(item => item.role === 'user' && item.request && !item.request.localOnly);
     this.el('clear-context').disabled = busy || (!this.history.length && !this.contextQuestions.length && !this.isDiscussion());
     this.renderContextInfo();
   },
   setBusy(value) {
+    if (value) this.closePopovers?.();
     this.updateActions();
-    this.el('refresh').disabled = value;
+    for (const id of ['refresh', 'input', 'model-select', 'effort', 'target', 'target-trigger', 'all', 'preview', 'model-trigger', 'picker-toggle']) {
+      const node = this.el(id);
+      if (node) node.disabled = value;
+    }
+    this.el('questions').inert = value;
+    this.el('references').inert = value;
     this.el('auto-apply').disabled = value;
+    this.el('send').hidden = value;
     this.el('stop').hidden = !value;
   },
   async applyRemote(q, snap, answer, { signal, timeoutSeconds } = {}) {

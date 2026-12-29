@@ -26,7 +26,9 @@ const DialogueAssistant = {
     window.addEventListener('message', event => this.onPageState(event));
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'local' || (!changes.activeAiProfileId && !changes.aiProfiles && !changes.aiConfig)) return;
-      this.loadProfileEffort(Boolean(changes.activeAiProfileId));
+      this.stop('模型设置已变化，已停止生成');
+      this.resetSession();
+      this.loadProfileEffort(true);
     });
     this.loadProfileEffort(true);
     this.ensureUI();
@@ -39,6 +41,9 @@ const DialogueAssistant = {
     window.addEventListener('pagehide', () => {
       this.stop();
       this.resetSession();
+      observer.disconnect();
+      for (const request of this.stateRequests.values()) { clearTimeout(request.timer); request.resolve(null); }
+      this.stateRequests.clear();
     }, { once: true });
   },
 
@@ -48,11 +53,13 @@ const DialogueAssistant = {
 
   async loadProfileEffort(resetSelection = false) {
     const loadId = ++this.profileLoadId;
+    this.profileConfig = null;
+    this.reasoningEffort = null;
     try {
       const data = await chrome.storage.local.get(['aiProfiles', 'activeAiProfileId', 'aiConfig']);
       if (loadId !== this.profileLoadId) return;
-      const profiles = Array.isArray(data.aiProfiles) ? data.aiProfiles : [];
-      const active = profiles.find(item => item.id === data.activeAiProfileId) || profiles[0] || data.aiConfig;
+      const active = AIConfig.selected(data);
+      if (!active) throw new Error('请先选择模型');
       const id = active?.id || data.activeAiProfileId || null;
       const effort = AIConfig.efforts.includes(active?.reasoningEffort) ? active.reasoningEffort : '';
       if (resetSelection || id !== this.profileId || this.reasoningEffort === null) this.reasoningEffort = effort;
@@ -62,13 +69,13 @@ const DialogueAssistant = {
       this.render();
     } catch (err) {
       if (loadId !== this.profileLoadId) return;
-      this.reasoningEffort = '';
-      this.setStatus('无法读取模型设置', 'error');
+      this.setStatus(err.message, 'error');
     }
   },
 
   onPageState(event) {
-    if (event.source !== window || event.data?.type !== 'CX_DIALOGUE_STATE') return;
+    if (!AIChatFrame.same(event, window) || event.data?.type !== 'CX_DIALOGUE_STATE') return;
+    if (event.data.requestId != null && !this.stateRequests.has(event.data.requestId)) return;
     const state = event.data.isSending;
     this.agentState = typeof state === 'boolean' ? state : null;
     const request = this.stateRequests.get(event.data.requestId);
@@ -82,6 +89,8 @@ const DialogueAssistant = {
   },
 
   requestAgentState() {
+    for (const request of this.stateRequests.values()) { clearTimeout(request.timer); request.resolve(null); }
+    this.stateRequests.clear();
     const requestId = ++this.nextStateRequestId;
     return new Promise(resolve => {
       const timer = setTimeout(() => {
@@ -91,13 +100,13 @@ const DialogueAssistant = {
         resolve(null);
       }, 1500);
       this.stateRequests.set(requestId, { resolve, timer });
-      window.postMessage({ type: 'CX_DIALOGUE_STATE_REQUEST', requestId }, '*');
+      window.postMessage({ type: 'CX_DIALOGUE_STATE_REQUEST', requestId }, location.origin);
     });
   },
 
   ensureUI() {
     if (!this.isChatPage()) {
-      if (this.busy) this.stop();
+      if (this.busy || this.checking) this.stop();
       this.resetSession();
       this.agentState = null;
       this.reasoningEffort = this.profileDefaultEffort;
@@ -106,7 +115,7 @@ const DialogueAssistant = {
     const currentSystem = this.readSystem();
     if (currentSystem && (this.session?.system || this.pendingTurn?.system) &&
         currentSystem !== (this.pendingTurn?.system || this.session?.system)) {
-      if (this.busy) this.stop();
+      if (this.busy || this.checking) this.stop();
       this.resetSession();
       this.reasoningEffort = this.profileDefaultEffort;
     }
@@ -122,7 +131,11 @@ const DialogueAssistant = {
       button.id = 'cx-dialogue-generate';
       button.type = 'button';
       button.className = 'cx-dialogue-generate';
-      button.addEventListener('click', () => this.busy ? this.stop() : this.start());
+      button.addEventListener('click', event => {
+        if (!event.isTrusted) return;
+        if (this.busy || this.checking) this.stop();
+        else this.start();
+      });
       toolbar.appendChild(button);
     }
     if (!toolbar.querySelector('#cx-dialogue-effort')) {
@@ -138,7 +151,7 @@ const DialogueAssistant = {
         option.textContent = labels[index];
         select.appendChild(option);
       });
-      select.addEventListener('change', () => { this.reasoningEffort = select.value; });
+      select.addEventListener('change', event => { if (event.isTrusted) this.reasoningEffort = select.value; });
       toolbar.appendChild(select);
     }
     if (!toolbar.querySelector('#cx-dialogue-status')) {
@@ -150,13 +163,7 @@ const DialogueAssistant = {
       toolbar.appendChild(status);
     }
     this.render();
-    if (this.busy) {
-      this.lockInput();
-      if (this.generated) {
-        const input = document.querySelector('.chat-container .input-textarea');
-        if (input && input.value !== this.generated) this.setDraft(this.generated);
-      }
-    }
+    if (this.busy && this.draftChanged()) this.stop('输入框内容发生变化，已保留当前草稿');
   },
 
   render() {
@@ -294,10 +301,16 @@ const DialogueAssistant = {
     this.lockedInputs.clear();
   },
 
+  draftChanged() {
+    return this.draftField !== document.querySelector('.chat-container .input-textarea') ||
+      this.draftField.value !== this.draftValue;
+  },
+
   setDraft(value) {
     const input = document.querySelector('.chat-container .input-textarea');
     if (!input) return;
     Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, value);
+    this.draftValue = input.value;
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.scrollTop = input.scrollHeight;
   },
@@ -319,7 +332,10 @@ const DialogueAssistant = {
     if (this.busy || this.checking) return;
     this.checking = true;
     this.render();
+    const revision = this.profileLoadId;
+    const id = this.nextStateRequestId + 1;
     const state = await this.requestAgentState();
+    if (!this.checking || id !== this.nextStateRequestId || revision !== this.profileLoadId) return;
     this.checking = false;
     if (state !== false) {
       this.setStatus(state === true ? '请等待智能体回复完成' : '无法确认智能体是否已结束回复', 'error');
@@ -329,7 +345,9 @@ const DialogueAssistant = {
       this.setStatus('模型设置尚未就绪', 'error');
       return;
     }
-    if (!document.querySelector('.chat-container .input-textarea')) {
+    const field = document.querySelector('.chat-container .input-textarea');
+    if (field?.value.trim()) return this.setStatus('请先保存或清空当前草稿', 'error');
+    if (!field || field.disabled || field.readOnly) {
       this.setStatus('未找到对话输入框', 'error');
       return;
     }
@@ -350,6 +368,8 @@ const DialogueAssistant = {
     }
     this.generated = '';
     this.pendingTurn = turn;
+    this.draftField = field;
+    this.draftValue = field.value;
     this.busy = true;
     this.lockInput();
     this.setStatus('正在连接模型…');
@@ -359,6 +379,7 @@ const DialogueAssistant = {
       this.port = port;
       port.onMessage.addListener(message => {
         if (this.port !== port) return;
+        if (this.draftChanged()) return this.stop('输入框内容发生变化，已保留当前草稿');
         if (this.agentState !== false || !this.isPendingAgentUnchanged()) {
           this.stop('智能体回复内容发生变化，本次生成已取消');
           return;
@@ -407,6 +428,7 @@ const DialogueAssistant = {
   finish(port, message, type = '') {
     if (port && this.port !== port) return;
     this.port = null;
+    this.draftField = null;
     this.busy = false;
     this.pendingTurn = null;
     clearInterval(this.keepAliveTimer);
@@ -417,6 +439,11 @@ const DialogueAssistant = {
   },
 
   stop(message = '已停止生成') {
+    if (this.checking) {
+      this.checking = false;
+      this.nextStateRequestId++;
+      this.setStatus(message);
+    }
     if (!this.busy) return;
     const port = this.port;
     try { port?.postMessage({ type: 'cancel' }); } catch (err) { /* The port may be closed. */ }

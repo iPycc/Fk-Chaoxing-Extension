@@ -68,6 +68,7 @@
         "modules/ai/fill/exam.js",
         "modules/ai/fill/view.js",
         "modules/ai/fill/main.js",
+        "modules/ai/chat/settings.js",
         "modules/ai/chat/main.js",
         "modules/ai/chat/page.js",
         "modules/ai/chat/init.js",
@@ -86,7 +87,11 @@
       "resources": [
         "assets/table.json",
         "injected.js",
+        "modules/ui/theme.css",
         "modules/ai/chat/main.css",
+        "settings.html",
+        "settings.css",
+        "settings.js",
         "icons/chaoxing.png"
       ],
       "matches": [
