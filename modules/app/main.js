@@ -18,13 +18,6 @@ const ChaoxingHelper = {
   // Init DOM-dependent modules
   initDOMModules() {
     try {
-      // Listen for UEditor unlock messages from injected script
-      window.addEventListener('message', (event) => {
-        if (event.data && event.data.type === 'CX_UE_UNLOCKED') {
-          GlobalLogger.success(`已解锁 ${event.data.count} 个 UEditor 编辑器`);
-        }
-      });
-
       CopyEnabler.ready().catch((err) => {
         GlobalLogger.error('字体解密失败', err.message);
       });
@@ -41,9 +34,6 @@ const ChaoxingHelper = {
       }
       
       // The top frame owns extraction; child frames only serve the frame bridge.
-      if (window.self === window.top) {
-        GlobalLogger.info('插件加载完成');
-      }
       if (window.self === window.top) this.autoExtractQuestions();
     } catch (err) {
       GlobalLogger.error('模块初始化失败', err.message);
@@ -54,16 +44,11 @@ const ChaoxingHelper = {
   async autoExtractQuestions() {
     try {
       const url = window.location.href;
-      // 支持更多超星考试/作业/章节页面的 URL 匹配模式
-      const isExam = url.includes('/exam-ans/mooc2/exam/preview') || url.includes('/exam/test/reVersionTestStartNew');
-      const isHomeworkOrChapter = url.includes('/mycourse/studentstudy') || url.includes('/work/mooc/') || url.includes('/work/doHomeWorkNew') || url.includes('knowledge/cards');
-      const isHomeworkWorkPage = url.includes('/mooc-ans/mooc2/work/dowork') || url.includes('/work/dowork');
-      
-      if (!(isExam || isHomeworkOrChapter || isHomeworkWorkPage)) return;
+      if (!QuestionCollector.extractors.some(extractor => extractor.canHandle(url))) return;
       const result = await QuestionCollector.collectForExtraction();
       if (!result.count) return;
       GlobalLogger.success(`自动提取完成，共 ${result.count} 道题目`);
-      chrome.runtime.sendMessage({ action: 'updateBadge', count: result.count });
+      await chrome.runtime.sendMessage({ action: 'updateBadge', count: result.count });
     } catch (err) {
       console.error('[Fk-Chaoxing] 自动提取失败', err);
     }
@@ -87,16 +72,6 @@ const ChaoxingHelper = {
 
 FK.app.main = ChaoxingHelper;
 
-// Start
-try {
-  // Check if plugin is enabled before initializing
-  chrome.storage.local.get('pluginEnabled', (data) => {
-    if (data.pluginEnabled !== false) {
-      ChaoxingHelper.init();
-    } else {
-      console.log('[Fk-Chaoxing] 插件已软关闭，未加载。');
-    }
-  });
-} catch (err) {
-  console.error('[Fk-Chaoxing] Boot failure:', err);
-}
+chrome.storage.local.get('pluginEnabled').then(data => {
+  if (data.pluginEnabled !== false) ChaoxingHelper.init();
+}).catch(error => GlobalLogger.error('插件启动失败', error.message));

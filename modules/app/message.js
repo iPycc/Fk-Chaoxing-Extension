@@ -4,7 +4,14 @@
 const ContentMessageHandler = {
   // 初始化消息监听
   init() {
+    if (window !== window.top) return;
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+      if (sender.id !== chrome.runtime.id || sender.tab) return;
+      if (request.action === 'frameLog') {
+        GlobalLogger.addLogEntry(request.entry, false);
+        sendResponse({ success: true });
+        return;
+      }
       this.handleMessage(request, sender, sendResponse);
       return true; // 保持消息通道开启以支持异步响应
     });
@@ -34,7 +41,9 @@ const ContentMessageHandler = {
 
         case 'openAiChat':
           if (window.self !== window.top) return;
+          if (AIChat.pending) throw new Error('当前任务尚未结束，请稍后重试');
           AIChat.quickEffort = request.reasoningEffort ?? null;
+          AIChat.singleUseEffort = AIChat.quickEffort !== null;
           await AIChat.open();
           sendResponse({ success: true });
           break;
@@ -79,7 +88,7 @@ const ContentMessageHandler = {
       }
       sendResponse({
         success: false,
-        message: '获取题目失败'
+        message: err.message || '获取题目失败'
       });
     }
   },
@@ -108,7 +117,7 @@ const ContentMessageHandler = {
       if (typeof AIAnswerCore === 'undefined') {
         throw new Error('AI 模块未加载');
       }
-      if (AIAnswerCore.isProcessing) throw new Error('答题任务正在进行中');
+      if (AIAnswerCore.isProcessing || AIChat.pending) throw new Error('答题任务正在进行中');
       AIAnswerCore.processAllQuestions(config).catch(() => {
         // Core reports the terminal error to the page panel and global log.
       });
