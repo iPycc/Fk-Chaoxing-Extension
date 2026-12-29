@@ -1,5 +1,6 @@
 // Local DOM regression for the reading-subquestion fixes.
 // Usage: npm test  (or: node regress.mjs <projectDir>)
+import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { JSDOM } from 'jsdom';
@@ -16,6 +17,8 @@ const files = [
   'modules/ai/fill/choice.js',
   'modules/ai/fill/editor.js',
   'modules/ai/fill/verify.js',
+  'modules/ai/answer/envelope.js',
+  'modules/ai/fill/exam.js',
   'modules/ai/fill/main.js'
 ];
 const source = files.map(file => fs.readFileSync(path.join(root, file), 'utf8')).join('\n')
@@ -61,16 +64,22 @@ const passage = (letter, image) => `
     </div>
   </div>`;
 
-// P2/P3: repeated local numbers across two passages must keep all questions and
-// carry each owning passage text and images.
-{
+async function suite(name, test) {
+  try { await test(); }
+  catch (error) {
+    failures++;
+    console.error(`FAIL ${name}`, error);
+  }
+}
+
+await suite('阅读子题的题号和材料', async () => {
   const window = boot(`<body>
     <div class="singleQuesId" id="questionA">${passage('A', 'a')}</div>
     <div class="singleQuesId" id="questionB">${passage('B', 'b')}</div>
   </body>`);
   const { document } = window;
   const extracted = window.__t.HomeworkExtractor.extract(document, true);
-  check('two passages produce four sub-questions', extracted.length === 4, `got ${extracted.length}`);
+  assert.equal(extracted.length, 4);
   const parsed = extracted.map(question => window.__t.AIAnswerCore.parseQuestionContainer(question.container, document, ''));
   const keys = parsed.map(question => window.__t.QuestionKey.from(question, { doc: document, header: '' }));
   check('keys stay unique across repeated local numbers', new Set(keys).size === keys.length, keys.join(', '));
@@ -81,11 +90,10 @@ const passage = (letter, image) => `
   check('second passage does not inherit first passage text',
     parsed[2].parentTitle.includes('阅读原文 B') && parsed[2].parentImages[0]?.url.includes('/b.png'),
     JSON.stringify({ title: parsed[2].parentTitle, images: parsed[2].parentImages }));
-}
+  window.close();
+});
 
-// P1: exam reading sub-questions must resolve the outer exam container, enter
-// the temp-save queue and honour bridge results.
-{
+await suite('考试阅读题的暂存', async () => {
   const window = boot(`<body>
     <input id="answerMode" value="1">
     <div class="singleQuesId" id="sigleQuestionDiv_999">
@@ -111,21 +119,17 @@ const passage = (letter, image) => `
     JSON.stringify({ title: question.parentTitle, images: question.parentImages, id: question.subquestionId }));
   check('exam sub-question keeps its own controls and the outer exam container',
     question.container === sub && question.examContainer === outer && question.examContainerId === 'sigleQuestionDiv_999');
-  const snapshot = window.__t.QuestionSnapshot.question(question);
+  const snapshot = JSON.parse(JSON.stringify(window.__t.QuestionSnapshot.question(question)));
   check('snapshot survives structured serialization and keeps the exam identity',
     snapshot.examContainerId === 'sigleQuestionDiv_999' && !('examContainer' in snapshot)
-      && window.__t.QuestionContainers.sameContext(question, snapshot));
+      && window.__t.QuestionSnapshot.same({ ...question, questionKey: snapshot.questionKey }, snapshot));
 
   const bridgeTargets = [];
   let bridgeOk = true;
-  document.addEventListener('CX_EXAM_TEMP_SAVE', event => {
-    const container = event.target;
-    const request = JSON.parse(container.dataset.cxExamSaveRequest);
-    bridgeTargets.push(container.id);
-    container.dataset.cxExamSaveAccepted = request.id;
-    container.dataset.cxExamSaveResult = JSON.stringify({ id: request.id, ok: bridgeOk, error: bridgeOk ? '' : '暂存失败' });
-    container.dispatchEvent(new window.Event('CX_EXAM_TEMP_SAVE_RESULT', { bubbles: true }));
-  });
+  window.chrome.runtime.sendMessage = async ({ request }) => {
+    bridgeTargets.push(request.containerId);
+    return { ok: bridgeOk, error: bridgeOk ? '' : '暂存失败' };
+  };
   await window.__t.AIAnswerCore.saveExamAnswer(question, { timeoutSeconds: 1 });
   check('temp-save bridge receives the outer exam container', bridgeTargets.join() === 'sigleQuestionDiv_999', bridgeTargets.join());
 
@@ -140,23 +144,25 @@ const passage = (letter, image) => `
   try { await window.__t.AIAnswerCore.saveExamAnswer(question, { timeoutSeconds: 1 }); }
   catch (err) { error = err.message; }
   check('bridge failure surfaces as an unconfirmed save', error.includes('暂存失败'), error);
-}
+  window.close();
+});
 
-// Keep reviewed behaviours: partial blanks write only answered slots, plain
-// textareas receive raw text.
-{
+await suite('部分填空', async () => {
   const window = boot('<body></body>');
   const core = window.__t.AIAnswerCore;
-  const targets = [{ id: 1 }, { id: 2 }];
-  const question = { fillTargets: targets, container: null, type: 'fill_blank' };
-  const writes = [];
-  window.__t.AIFillEditor.matches = (target, value) => writes.find(item => item.target === target)?.value === value;
-  core.writeEditorContent = (target, value) => { writes.push({ target, value }); return true; };
-  const ok = await core.applyFillBlankAnswer(question, { answers: ['甲', ''] });
+  window.document.body.innerHTML = '<div class="singleQuesId" typename="填空题"><h3>填空</h3><div class="Answer"><textarea></textarea></div><div class="Answer"><textarea>保留</textarea></div></div>';
+  const question = core.parseQuestionContainer(window.document.querySelector('.singleQuesId'), window.document, '');
+  const result = await core.applyAnswerToQuestion(question, { answers: ['甲', ''] });
+  const fields = window.document.querySelectorAll('textarea');
   check('partial blank answer leaves other blanks untouched',
-    ok === true && writes.length === 1 && writes[0].target === targets[0] && writes[0].value === '甲',
-    JSON.stringify(writes));
-}
-
+    result.status === 'partial' && fields[0]?.value === '甲' && fields[1]?.value === '保留');
+  window.close();
+});
+await suite('答案校验和填写', () => import('./answer-regress.mjs'));
+await suite('字体解析', () => import('./font-regress.mjs'));
+await suite('本页题目提取和排版', () => import('./extraction-regress.mjs'));
+await suite('采集和页面交互', () => import('./integration-regress.mjs'));
+await suite('网络请求', async () => (await import('./net-regress.mjs')).testNet(root));
+await suite('对话和作答范围', async () => (await import('./chat-regress.mjs')).chatRegress(root, check));
 console.log(failures ? `\n${failures} failing` : '\nall passing');
-process.exit(failures ? 1 : 0);
+process.exitCode = failures ? 1 : 0;
