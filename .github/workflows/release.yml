@@ -20,6 +20,7 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out source
         uses: actions/checkout@v7
@@ -35,6 +36,12 @@ jobs:
             echo "Invalid manifest version: $version" >&2
             exit 1
           fi
+          node -e '
+            const { version } = require("./manifest.json")
+            if (typeof version !== "string" || !version.split(".").every(v =>
+              /^(0|[1-9]\d{0,4})$/.test(v) && Number(v) <= 65535) || version === "0.0.0")
+              throw new Error("Invalid Chrome extension version")
+          '
           if [[ ! -s "releases/$version.md" ]]; then
             echo "Missing release notes: releases/$version.md" >&2
             exit 1
@@ -46,27 +53,50 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
-        shell: bash
+        shell: python
         run: |
-          if draft="$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>/dev/null)"; then
-            if [[ "$draft" == "true" ]]; then
-              echo "Release $VERSION exists as a draft; inspect it before retrying." >&2
-              exit 1
-            fi
-            echo "Release $VERSION is already published; skipping."
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$VERSION" >/dev/null 2>&1; then
-              echo "Tag $VERSION exists without a release; inspect it before retrying." >&2
-              exit 1
-            fi
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
+          import json, os, re, subprocess
+          repo = os.environ['GITHUB_REPOSITORY']
+          version = os.environ['VERSION']
+          def pages(resource):
+              command = ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/{resource}?per_page=100']
+              for page in json.loads(subprocess.check_output(command)):
+                  yield from page
+          def parts(tag):
+              if not re.fullmatch(r'v?[0-9]+(?:\.[0-9]+){0,3}', tag):
+                  return ()
+              values = tuple(map(int, tag.lstrip('v').split('.')))
+              return values + (0,) * (4 - len(values))
+          releases = list(pages('releases'))
+          existing = next((r for r in releases if r['tag_name'] == version), None)
+          tags = {tag['name'] for tag in pages('tags')}
+          if existing and (existing['draft'] or existing['prerelease'] or version not in tags):
+              raise SystemExit('The release is incomplete. Inspect it before retrying.')
+          if not existing and any(parts(tag) == parts(version) for tag in tags):
+              raise SystemExit('A tag for this version already exists. Inspect it before retrying.')
+          latest = all(parts(version) > parts(r['tag_name']) for r in releases if not r['draft'] and not r['prerelease'])
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('skip=' + str(bool(existing)).lower(), file=output)
+              print('latest=' + str(latest).lower(), file=output)
 
       - name: Check JavaScript syntax
         if: steps.existing.outputs.skip != 'true'
         shell: bash
         run: git ls-files -z '*.js' | xargs -0 -r -n 1 node --check
+
+      - name: Set up Node.js for regression tests
+        if: steps.existing.outputs.skip != 'true'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '>=24.15.0 <25'
+          package-manager-cache: false
+
+      - name: Run extension regressions
+        if: steps.existing.outputs.skip != 'true'
+        working-directory: tests
+        run: |
+          npm ci --ignore-scripts
+          npm test
 
       - name: Package extension
         if: steps.existing.outputs.skip != 'true'
@@ -78,7 +108,42 @@ jobs:
           git archive --format=zip --output="dist/Fk-Chaoxing-Extension-v$VERSION.zip" HEAD \
             manifest.json background.js injected.js \
             popup.css popup.html popup.js assets icons modules
-          python3 -m zipfile -t "dist/Fk-Chaoxing-Extension-v$VERSION.zip"
+
+      - name: Check packaged files against source
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        shell: python
+        run: |
+          import os, pathlib, struct, subprocess, zipfile, zlib
+          paths = ['manifest.json', 'background.js', 'injected.js', 'popup.css', 'popup.html',
+                   'popup.js', 'assets', 'icons', 'modules']
+          expected = subprocess.check_output(['git', 'ls-files', '-z', '--', *paths]).decode().strip('\0').split('\0')
+          archive = pathlib.Path('dist', 'Fk-Chaoxing-Extension-v' + os.environ['VERSION'] + '.zip')
+          with zipfile.ZipFile(archive) as package, archive.open('rb') as stream:
+              entries = [item for item in package.infolist() if not item.is_dir()]
+              if sorted(item.filename for item in entries) != sorted(expected):
+                  raise SystemExit('Unexpected, missing or duplicate files in the archive')
+              for item in entries:
+                  stream.seek(item.header_offset)
+                  header = stream.read(30)
+                  flags, compression = struct.unpack_from('<HH', header, 6)
+                  if flags != item.flag_bits or compression != item.compress_type:
+                      raise SystemExit('Inconsistent entry header for ' + item.filename)
+                  name_size, extra_size = struct.unpack_from('<HH', header, 26)
+                  if header[:4] != b'PK\x03\x04' or stream.read(name_size) != item.filename.encode():
+                      raise SystemExit('Invalid archive header for ' + item.filename)
+                  stream.seek(extra_size, 1)
+                  data = stream.read(item.compress_size)
+                  if item.compress_type == zipfile.ZIP_DEFLATED:
+                      decoder = zlib.decompressobj(-15)
+                      data = decoder.decompress(data)
+                      if not decoder.eof or decoder.unused_data:
+                          raise SystemExit('Invalid compressed content for ' + item.filename)
+                  elif item.compress_type != zipfile.ZIP_STORED:
+                      raise SystemExit('Unsupported compression for ' + item.filename)
+                  if len(data) != item.file_size or data != pathlib.Path(item.filename).read_bytes():
+                      raise SystemExit('Damaged archive entry ' + item.filename)
 
       - name: Publish tag and release
         if: steps.existing.outputs.skip != 'true'
@@ -87,8 +152,15 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f "ref=refs/tags/$VERSION" -f "sha=$GITHUB_SHA" --silent
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/$VERSION...$GITHUB_REF_NAME" --jq .status)"
+          if [[ "$status" != "identical" ]]; then
+            echo "Release tag and branch differ. Inspect the tag before publishing." >&2
+            exit 1
+          fi
           gh release create "$VERSION" "dist/Fk-Chaoxing-Extension-v$VERSION.zip" \
-            --target "$GITHUB_SHA" \
+            --verify-tag \
             --title "v$VERSION" \
             --notes-file "releases/$VERSION.md" \
-            --latest
+            --latest=${{ steps.existing.outputs.latest }}
