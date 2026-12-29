@@ -16,8 +16,17 @@ const AIAnswerRunner = {
       }
     }
   },
-  pool(concurrency, worker) {
-    return Promise.all(Array.from({ length: Math.max(0, concurrency) }, () => worker()));
+  async pool(concurrency, worker, controller) {
+    let failure;
+    const run = async () => {
+      try { await worker(); }
+      catch (error) {
+        failure ??= error;
+        controller?.abort();
+      }
+    };
+    await Promise.all(Array.from({ length: concurrency }, run));
+    if (failure) throw failure;
   }
 };
 FK.ai.answer.runner = AIAnswerRunner;
