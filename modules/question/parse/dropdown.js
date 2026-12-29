@@ -17,7 +17,7 @@ const DropdownQuestions = {
       const id = this.text(label?.textContent).replace(/[.、．。]$/, '').trim();
       const clone = node.cloneNode(true);
       clone.querySelector(':scope > span, :scope > i')?.remove();
-      return { id, text: QuestionContainers.text(clone) };
+      return { id, text: QuestionContainers.text(clone, false) };
     }).filter(item => item.id && item.text);
   },
 

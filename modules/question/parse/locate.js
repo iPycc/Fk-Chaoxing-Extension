@@ -1,13 +1,16 @@
 // Locate actual questions before parsing titles or answer controls.
 const QuestionContainers = {
   find(doc = document) {
-    const candidates = Array.from(doc.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer, .readCompreHensionItem'));
-    return candidates.filter(container => {
-      if (!container.isConnected) return false;
-      // A combined question contributes context; only its leaf questions own answers.
-      if (Array.from(container.querySelectorAll('.singleQuesId, .TiMu, .questionLi, .reading_answer, .readCompreHensionItem'))
-        .some(child => this.hasTitle(child))) return false;
-      return this.hasTitle(container);
+    const selector = '.singleQuesId, .TiMu, .questionLi, .reading_answer, .readCompreHensionItem';
+    // The innermost container owns the controls. The outer passage provides context.
+    return Array.from(doc.querySelectorAll(selector)).filter(node => !node.querySelector(selector));
+  },
+
+  extract(doc, withContainers, parser = (node, doc) => AIAnswerCore.parseQuestionContainer(node, doc, '')) {
+    return this.find(doc).map(node => {
+      const question = parser(node, doc);
+      if (!question) return withContainers ? { title: '', container: node, docRef: doc } : { title: '' };
+      return withContainers ? question : QuestionSnapshot.question(question);
     });
   },
 
@@ -33,8 +36,7 @@ const QuestionContainers = {
       current = current.parentElement?.closest('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
     }
     if (!node) return '';
-    const passages = node.ownerDocument.querySelectorAll('.readComprehensionQues, .singleQuesId, .questionLi, .TiMu');
-    return 'passage:' + (Array.from(passages).indexOf(node) + 1);
+    return 'passage:' + QuestionKey.identity(node);
   },
 
   subquestionId(container, parent, parentId, number) {
@@ -65,7 +67,7 @@ const QuestionContainers = {
   },
 
   typeLabel(container) {
-    return container.getAttribute('typename') || container.querySelector('.read_type, h3 .colorShallow, .newZy_TItle, .newZy_Title')?.textContent || '';
+    return container.getAttribute('typename') || container.querySelector('.read_type, h3 .colorShallow, .newZy_TItle, .newZy_Title, .Zy_TItle, .Zy_Title')?.textContent || '';
   },
 
   stemRoot(container) {
@@ -75,6 +77,7 @@ const QuestionContainers = {
     clone.querySelectorAll('.readComprehensionQues, .reading_answer, .readCompreHensionItem, .stem_answer, .stem_answer2, .Answer, .Zy_ulTop, .Zy_ulTk, .blankItemDiv, .matching, .selectBox, .edui-editor, .InpDIV, input, textarea, iframe, button, script, style')
       .forEach(node => node.remove());
     this.optionNodes(clone).forEach(node => node.remove());
+    clone.querySelectorAll('.lineCt, .firstUlList, .secondUlList, .thirdUlList').forEach(node => node.remove());
     return clone;
   },
 
@@ -110,7 +113,7 @@ const QuestionContainers = {
 
   withImageLinks(text = '', root) {
     const seen = new Set();
-    const links = this.images(root).filter(image => {
+    const links = (Array.isArray(root) ? root : this.images(root)).filter(image => {
       if (seen.has(image.url) || text.includes(image.url)) return false;
       seen.add(image.url);
       return true;
@@ -118,10 +121,19 @@ const QuestionContainers = {
     return [text.trim(), ...links].filter(Boolean).join('\n');
   },
 
-  text(root) {
+  stripTitleNumber(text) {
+    // A bare number is a prefix only next to a type label. Keep IPs and decimals.
+    return text.replace(/^(?:\d+[.、．](?!\d)|[（(]\d+[）)]|\d+\s*(?=[【[(（](?:单选|多选|判断|填空|简答|连线|排序|编程|阅读|计算|论述)))\s*/, '');
+  },
+
+  text(root, stripNumber = true) {
     if (!root) return '';
     const clone = root.cloneNode(true);
     clone.querySelectorAll('script, style, .read_type').forEach(node => node.remove());
+    if (stripNumber) {
+      const index = clone.querySelector('.index, .question-number, .question-num, .Zy_TItle > i.fl, .Zy_Title > i.fl');
+      if (index && /^\d+[.、．]?$/.test(index.textContent.trim())) index.remove();
+    }
     clone.querySelectorAll('.colorShallow').forEach(node => {
       if (/^[（(]?(?:单选题|多选题|判断题|填空题|简答题|排序题|连线题)[）)]?$/.test(node.textContent.trim())) node.remove();
     });
@@ -133,14 +145,16 @@ const QuestionContainers = {
     clone.querySelectorAll('br').forEach(node => node.replaceWith(clone.ownerDocument.createTextNode('\n')));
     clone.querySelectorAll('td, th').forEach(node => node.append(clone.ownerDocument.createTextNode(' | ')));
     clone.querySelectorAll('p, div, li, pre, tr').forEach(node => node.append(clone.ownerDocument.createTextNode('\n')));
-    return (clone.textContent || '').replace(/[\t\r ]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n')
-      .trim().replace(/^(?:\d+[.、．]|[（(]\d+[）)])\s*/, '');
+    const text = (clone.textContent || '').replace(/[\t\r ]+/g, ' ').replace(/ *\n */g, '\n').replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return stripNumber ? this.stripTitleNumber(text) : text;
   },
 
   describe(container) {
     const root = this.stemRoot(container);
     const parent = this.subquestionParent(container);
-    const parentId = this.stableId(parent);
+    const parentId = parent?.matches('.readComprehensionQues') && !parent.id && !parent.getAttribute('qid')
+      ? `${this.stableId(parent)}/${QuestionKey.identity(parent)}` : this.stableId(parent);
     const parentRoot = parent ? this.stemRoot(parent) : null;
     const number = this.subquestionNumber(container);
     const optionRoots = [...this.optionNodes(container), ...container.querySelectorAll('.lineCt, .firstUlList > li:not(.groupTitile), .secondUlList > li:not(.groupTitile), .stem_answer > .clearfix')];
@@ -158,23 +172,28 @@ const QuestionContainers = {
     };
   },
 
-  sameContext(left, right) {
-    return ['parentTitle', 'parentId', 'subquestionId', 'images', 'parentImages', 'examContainerId']
-      .every(key => JSON.stringify(left[key]) === JSON.stringify(right[key]));
+  optionMarker(node) {
+    return node.querySelector('.num_option, .num_option_dx, .option-letter, span[data]');
+  },
+
+  optionLetter(node, index) {
+    const marker = this.optionMarker(node)?.textContent || '';
+    return marker.trim().match(/^([A-Z])(?:[.、．\s]|$)/i)?.[1].toUpperCase() || String.fromCharCode(65 + index);
+  },
+
+  optionText(node, index) {
+    const letter = this.optionLetter(node, index);
+    const body = (node.querySelector('.answer_p') || node).cloneNode(true);
+    const marker = this.optionMarker(body);
+    if (marker && /^[A-Z][.、．]?$/i.test(marker.textContent.trim())) marker.remove();
+    let text = this.text(body, false);
+    // Some legacy rows use a plain standalone letter instead of a marker element.
+    if (text[0]?.toUpperCase() === letter) text = text.replace(/^[A-Z](?:[.、．]|\n)\s*/i, '');
+    const content = this.withImageLinks(text, node);
+    return content ? `${letter}. ${content}` : '';
   },
 
   options(container) {
-    return this.optionNodes(container)
-      .map((node, index) => {
-        const marker = node.querySelector('.num_option, .num_option_dx, :scope > span[data]')?.textContent || '';
-        const letter = marker.match(/[A-Z]/i)?.[0]?.toUpperCase() || String.fromCharCode(65 + index);
-        const text = this.text(node.querySelector('.answer_p') || node).replace(/^[A-Z][.、．]\s*/i, '');
-        return text ? `${letter}. ${text}` : '';
-      }).filter(Boolean);
-  },
-
-  hasTitle(container) {
-    const title = this.titleRoot(container);
-    return Boolean(title && (title.textContent?.trim() || title.querySelector('img')));
+    return this.optionNodes(container).map((node, index) => this.optionText(node, index)).filter(Boolean);
   }
 };
